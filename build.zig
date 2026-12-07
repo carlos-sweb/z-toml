@@ -5,9 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const zvalue_dep = b.dependency("zvalue", .{ .target = target, .optimize = optimize });
-    const znumber_dep = b.dependency("znumber", .{ .target = target, .optimize = optimize });
     const zvalue_module = zvalue_dep.module("zvalue");
-    const znumber_module = znumber_dep.module("znumber");
 
     const ztoml_module = b.addModule("ztoml", .{
         .root_source_file = b.path("src/ztoml.zig"),
@@ -15,7 +13,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     ztoml_module.addImport("zvalue", zvalue_module);
-    ztoml_module.addImport("znumber", znumber_module);
 
     const docs_library = b.addLibrary(.{
         .name = "ztoml",
@@ -36,6 +33,7 @@ pub fn build(b: *std.Build) void {
         "tests/stringify_test.zig",
         "tests/roundtrip_test.zig",
         "tests/cross_check_test.zig",
+        "tests/hardening_tests.zig",
     };
 
     inline for (test_files) |test_file| {
@@ -62,9 +60,43 @@ pub fn build(b: *std.Build) void {
         }),
     });
     src_tests.root_module.addImport("zvalue", zvalue_module);
-    src_tests.root_module.addImport("znumber", znumber_module);
     const run_src_tests = b.addRunArtifact(src_tests);
     test_step.dependOn(&run_src_tests.step);
+
+    // Cross-engine benchmark harness (bench/compare/ztoml_bench.zig).
+    // Links libc ONLY on the benchmark binary so std.heap.c_allocator matches
+    // glibc malloc used by tomlc17, toml++, and toml-rs; ztoml remains pure Zig.
+    const xbench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/compare/ztoml_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    xbench_mod.addImport("ztoml", ztoml_module);
+    xbench_mod.addImport("zvalue", zvalue_module);
+    const xbench_exe = b.addExecutable(.{
+        .name = "ztoml_xbench",
+        .root_module = xbench_mod,
+    });
+    const install_xbench = b.addInstallArtifact(xbench_exe, .{});
+    const xbench_step = b.step("xbench", "Build the cross-engine TOML benchmark binary");
+    xbench_step.dependOn(&install_xbench.step);
+
+    // Official `toml-lang/toml-test` decoder & encoder adapter.
+    const tomltest_mod = b.createModule(.{
+        .root_source_file = b.path("bench/compare/ztoml_tomltest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    tomltest_mod.addImport("ztoml", ztoml_module);
+    const tomltest_exe = b.addExecutable(.{
+        .name = "ztoml_tomltest",
+        .root_module = tomltest_mod,
+    });
+    const install_tomltest = b.addInstallArtifact(tomltest_exe, .{});
+    const tomltest_step = b.step("tomltest", "Build the official toml-test decoder/encoder adapter");
+    tomltest_step.dependOn(&install_tomltest.step);
 
     b.default_step = test_step;
 }

@@ -15,3 +15,12 @@ zig-pkg/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Benchmark artifacts
+bench/compare/.deps/
+bench/compare/bin/
+bench/compare/corpus/
+bench/compare/raw/
+bench/compare/rust_toml/target/
+bench/compare/rust_toml/Cargo.lock
+bench/compare/go_toml/go.sum

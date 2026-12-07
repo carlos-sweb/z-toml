@@ -84,10 +84,15 @@ test "literal strings are verbatim (no escapes)" {
     try testing.expectEqualStrings("a\\nb", doc.asObject().value.get("s").?.asString().value.data);
 }
 
-test "multi-line strings are an explicit UnsupportedFeature, not silently wrong" {
+test "multi-line basic and literal strings are supported per TOML 1.0.0" {
     const allocator = testing.allocator;
-    try testing.expectError(ztoml.TomlError.UnsupportedFeature, ztoml.parse(allocator, "s = \"\"\"hi\"\"\""));
-    try testing.expectError(ztoml.TomlError.UnsupportedFeature, ztoml.parse(allocator, "s = '''hi'''"));
+    var doc1 = try ztoml.parse(allocator, "s = \"\"\"hi\"\"\"");
+    defer doc1.deinit();
+    try testing.expectEqualStrings("hi", doc1.asObject().value.get("s").?.asString().value.data);
+
+    var doc2 = try ztoml.parse(allocator, "s = '''hi'''");
+    defer doc2.deinit();
+    try testing.expectEqualStrings("hi", doc2.asObject().value.get("s").?.asString().value.data);
 }
 
 test "dotted keys create nested tables" {
