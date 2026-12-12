@@ -1,6 +1,6 @@
 .{
     .name = .ztoml,
-    .version = "0.3.3",
+    .version = "0.3.4",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x46c18c3ce8d905bb,
     .description = "Pure-Zig, SIMD-accelerated, TOML 1.0.0 compliant parser, validator, and serializer",
