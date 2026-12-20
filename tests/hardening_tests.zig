@@ -205,3 +205,52 @@ test "hardening: OOM injection (checkAllAllocationFailures) has zero memory leak
         }
     }.run, .{});
 }
+
+test "structured Diagnostic reports code, line, column, and offset" {
+    const alloc = testing.allocator;
+
+    // 1) DuplicateKey on line 2
+    var d1: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.DuplicateKey,
+        ztoml.Document.parseWithOptions(alloc, "port = 80\nport = 90\n", .{ .diagnostic = &d1 }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.duplicate_key, d1.code);
+    try testing.expectEqualStrings("DUPLICATE_KEY", d1.code.name());
+    try testing.expectEqual(@as(u32, 2), d1.line);
+    var msg_buf: [256]u8 = undefined;
+    const msg = d1.formatMessage(&msg_buf);
+    try testing.expect(std.mem.indexOf(u8, msg, "DUPLICATE_KEY") != null);
+
+    // 2) InvalidDateTime
+    var d2: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidDateTime,
+        ztoml.validateWithOptions(alloc, "d = 2024-02-30\n", .{ .diagnostic = &d2 }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.invalid_datetime, d2.code);
+    try testing.expectEqual(@as(u32, 1), d2.line);
+
+    // 3) UnterminatedString
+    var d3: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.UnterminatedString,
+        ztoml.Document.parseWithOptions(alloc, "a = 1\ns = \"hello\n", .{ .diagnostic = &d3 }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.unterminated_string, d3.code);
+    try testing.expectEqual(@as(u32, 2), d3.line);
+
+    // 4) DepthExceeded
+    var d4: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.DepthExceeded,
+        ztoml.Document.parseWithOptions(alloc, "a = [[[1]]]", .{ .max_depth = 2, .diagnostic = &d4 }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.depth_exceeded, d4.code);
+
+    // 5) Successful parse clears previous diagnostic
+    var doc = try ztoml.Document.parseWithOptions(alloc, "ok = true\n", .{ .diagnostic = &d4 });
+    defer doc.deinit();
+    try testing.expectEqual(ztoml.ErrorCode.ok, d4.code);
+    try testing.expectEqual(@as(u32, 0), d4.line);
+}

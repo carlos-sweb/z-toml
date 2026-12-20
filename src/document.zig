@@ -23,6 +23,9 @@ const simd = @import("simd.zig");
 const number_parse = @import("number_parse.zig");
 const number_fmt = @import("number_fmt.zig");
 const datetime = @import("datetime.zig");
+pub const diagnostic = @import("diagnostic.zig");
+pub const Diagnostic = diagnostic.Diagnostic;
+pub const ErrorCode = diagnostic.ErrorCode;
 
 pub const DateTime = datetime.DateTime;
 pub const DateTimeKind = datetime.DateTimeKind;
@@ -50,7 +53,28 @@ pub const DEFAULT_MAX_DEPTH: u32 = 1024;
 /// Options controlling TOML parsing and validation.
 pub const ParseOptions = struct {
     max_depth: u32 = DEFAULT_MAX_DEPTH,
+    /// Optional out-parameter populated only when parsing/validation fails
+    /// (zero overhead on the success hot path).
+    diagnostic: ?*Diagnostic = null,
 };
+
+pub fn errorToCode(err: TomlError) ErrorCode {
+    return switch (err) {
+        TomlError.UnexpectedToken => .unexpected_token,
+        TomlError.UnexpectedEnd => .unexpected_end,
+        TomlError.UnterminatedString => .unterminated_string,
+        TomlError.InvalidEscape => .invalid_escape,
+        TomlError.InvalidNumber => .invalid_number,
+        TomlError.InvalidDateTime => .invalid_datetime,
+        TomlError.InvalidUtf8 => .invalid_utf8,
+        TomlError.DuplicateKey => .duplicate_key,
+        TomlError.DepthExceeded => .depth_exceeded,
+        TomlError.UnsupportedFeature => .unsupported_feature,
+        TomlError.Unserializable => .unserializable,
+        TomlError.CircularStructure => .circular_structure,
+        TomlError.OutOfMemory => .out_of_memory,
+    };
+}
 
 /// Internal 4-bit node tag stored in `Node.meta[3:0]`.
 pub const Tag = enum(u4) {
@@ -253,14 +277,22 @@ pub const Document = struct {
 
     /// Parse a TOML 1.0.0 document with custom `ParseOptions`.
     pub fn parseWithOptions(allocator: Allocator, input: []const u8, options: ParseOptions) TomlError!Document {
+        if (options.diagnostic) |d| d.* = .{};
+
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const aa = arena.allocator();
 
         // Copy input into arena with 32 bytes of trailing zero padding so
         // every SIMD 32-byte load at `pos <= input.len` is in-bounds.
-        const padded_len = std.math.add(usize, input.len, simd.PAD_BYTES) catch return TomlError.OutOfMemory;
-        const padded = try aa.alloc(u8, padded_len);
+        const padded_len = std.math.add(usize, input.len, simd.PAD_BYTES) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
+        const padded = aa.alloc(u8, padded_len) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
         if (input.len > 0) @memcpy(padded[0..input.len], input);
         @memset(padded[input.len..padded_len], 0);
 
@@ -282,14 +314,31 @@ pub const Document = struct {
         // Pre-size pools conservatively to minimize arena reallocations.
         const est_nodes = @max(@as(usize, 16), input.len / 24);
         const est_tables = @max(@as(usize, 4), input.len / 128);
-        try parser.nodes.ensureTotalCapacity(aa, est_nodes);
-        try parser.tables.ensureTotalCapacity(aa, est_tables);
+        parser.nodes.ensureTotalCapacity(aa, est_nodes) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
+        parser.tables.ensureTotalCapacity(aa, est_tables) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
 
         // Node 0 = root table (table_id 0).
-        try parser.tables.append(aa, .{ .state = .root, .owner_scope = 0, .depth = 0 });
-        try parser.nodes.append(aa, Node.makeTable(0));
+        parser.tables.append(aa, .{ .state = .root, .owner_scope = 0, .depth = 0 }) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
+        parser.nodes.append(aa, Node.makeTable(0)) catch {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        };
 
-        try parser.parseDocument();
+        parser.parseDocument() catch |err| {
+            if (options.diagnostic) |d| {
+                d.* = Diagnostic.fromErrorCode(errorToCode(err), input, parser.pos);
+            }
+            return err;
+        };
 
         return .{
             .arena = arena,

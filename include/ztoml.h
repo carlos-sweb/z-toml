@@ -53,10 +53,51 @@ typedef struct {
 #define ZTOML_INVALID_INDEX ((size_t)-1)
 #define ZTOML_TAG_INVALID   ((uint32_t)0xFFFFFFFFu)
 
+/* Stable error codes returned by ztoml_last_error_code() / ztoml_error_info_t.code */
+#define ZTOML_ERR_OK                  0u
+#define ZTOML_ERR_UNEXPECTED_TOKEN    1u
+#define ZTOML_ERR_UNEXPECTED_END      2u
+#define ZTOML_ERR_UNTERMINATED_STRING 3u
+#define ZTOML_ERR_INVALID_ESCAPE      4u
+#define ZTOML_ERR_INVALID_NUMBER      5u
+#define ZTOML_ERR_INVALID_DATETIME    6u
+#define ZTOML_ERR_INVALID_UTF8        7u
+#define ZTOML_ERR_DUPLICATE_KEY       8u
+#define ZTOML_ERR_DEPTH_EXCEEDED      9u
+#define ZTOML_ERR_UNSUPPORTED_FEATURE 10u
+#define ZTOML_ERR_UNSERIALIZABLE      11u
+#define ZTOML_ERR_CIRCULAR_STRUCTURE  12u
+#define ZTOML_ERR_OUT_OF_MEMORY       13u
+#define ZTOML_ERR_INVALID_ARGUMENT    14u
+
+/* Structured diagnostic populated in thread-local storage on parse/validate/stringify failure.
+ * Lifetime contract: `name` points to static read-only storage; `message` points to an internal
+ * thread-local buffer valid ONLY until the next ztoml_* call on the same thread.
+ * Callers MUST NOT pass `name` or `message` to free() or ztoml_string_free(). */
+typedef struct {
+    uint32_t    code;    /* ZTOML_ERR_* (0 = OK) */
+    const char *name;    /* Stable SCREAMING_SNAKE_CASE code, e.g. "DUPLICATE_KEY" */
+    const char *message; /* Human-readable reason with line:col (thread-local, do NOT free) */
+    size_t      offset;  /* 0-based byte offset in input (0 if N/A) */
+    uint32_t    line;    /* 1-based line number (0 if N/A) */
+    uint32_t    column;  /* 1-based column number (0 if N/A) */
+} ztoml_error_info_t;
+
 uint32_t ztoml_abi_version(void);
 const char *ztoml_version(void);
 
-/* Validate TOML 1.0.0 input without returning a DOM. Returns false on invalid input or NULL with len > 0. */
+/* Thread-local error diagnostics (cleared on each parse/validate/stringify call).
+ * Returned `const char *` from ztoml_last_error_message() points to an internal thread-local
+ * buffer valid ONLY until the next ztoml_* call on the same thread; callers MUST NOT free() it. */
+uint32_t ztoml_last_error_code(void);
+const char *ztoml_error_name(uint32_t code);
+const char *ztoml_last_error_message(void);
+/* Populates *out with the last error on the current thread. Returns true if an error is active,
+ * false if last error is OK or out is NULL. */
+bool ztoml_last_error_info(ztoml_error_info_t *out);
+
+/* Validate TOML 1.0.0 input without returning a DOM. Clears thread-local last error at entry;
+ * returns false and populates last error on invalid input or NULL with len > 0. */
 bool ztoml_validate(const char *input, size_t input_len);
 
 /* Parse a TOML 1.0.0 document. Returns NULL on syntax/UTF-8/OOM error. */

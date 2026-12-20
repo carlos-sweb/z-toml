@@ -1,6 +1,6 @@
 .{
     .name = .ztoml,
-    .version = "1.0.0",
+    .version = "1.0.1",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x46c18c3ce8d905bb,
     .description = "Zero-dependency, pure-Zig, SIMD-accelerated TOML 1.0.0 parser, validator, serializer, and C-ABI v1 library",

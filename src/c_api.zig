@@ -14,6 +14,36 @@ pub const ZTomlStr = extern struct {
     len: usize,
 };
 
+pub const ZTomlErrorInfo = extern struct {
+    code: u32,
+    name: [*:0]const u8,
+    message: [*:0]const u8,
+    offset: usize,
+    line: u32,
+    column: u32,
+};
+
+const LastErrorState = struct {
+    diag: ztoml.Diagnostic = .{},
+    msg_buf: [256]u8 = @splat(0),
+
+    fn clear(self: *LastErrorState) void {
+        self.diag = .{};
+        self.msg_buf[0] = 0;
+    }
+
+    fn set(self: *LastErrorState, diag: ztoml.Diagnostic) void {
+        self.diag = diag;
+        _ = diag.formatMessage(&self.msg_buf);
+    }
+
+    fn setCode(self: *LastErrorState, code: ztoml.ErrorCode) void {
+        self.set(.{ .code = code });
+    }
+};
+
+threadlocal var last_err: LastErrorState = .{};
+
 pub const ZTomlDateTime = extern struct {
     kind: u8,
     month: u8,
@@ -62,10 +92,45 @@ pub export fn ztoml_version() callconv(.c) [*:0]const u8 {
     return ztoml.version;
 }
 
+pub export fn ztoml_last_error_code() callconv(.c) u32 {
+    return @backingInt(last_err.diag.code);
+}
+
+pub export fn ztoml_error_name(code: u32) callconv(.c) [*:0]const u8 {
+    return ztoml.diagnostic.errorNameFromCode(code).ptr;
+}
+
+pub export fn ztoml_last_error_message() callconv(.c) [*:0]const u8 {
+    return @ptrCast(&last_err.msg_buf[0]);
+}
+
+pub export fn ztoml_last_error_info(out: ?*ZTomlErrorInfo) callconv(.c) bool {
+    const dst = out orelse return false;
+    const d = last_err.diag;
+    dst.* = .{
+        .code = @backingInt(d.code),
+        .name = d.code.name().ptr,
+        .message = @ptrCast(&last_err.msg_buf[0]),
+        .offset = d.offset,
+        .line = d.line,
+        .column = d.column,
+    };
+    return d.code != .ok;
+}
+
 pub export fn ztoml_validate(input: ?[*]const u8, input_len: usize) callconv(.c) bool {
-    if (input == null and input_len > 0) return false;
+    last_err.clear();
+    if (input == null and input_len > 0) {
+        last_err.setCode(.invalid_argument);
+        return false;
+    }
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
-    ztoml.validate(alloc, slice) catch return false;
+    var diag: ztoml.Diagnostic = .{};
+    ztoml.validateWithOptions(alloc, slice, .{ .diagnostic = &diag }) catch |err| {
+        if (diag.code == .ok) diag = .{ .code = ztoml.errorToCode(err) };
+        last_err.set(diag);
+        return false;
+    };
     return true;
 }
 
@@ -78,14 +143,25 @@ pub export fn ztoml_parse_opts(
     input_len: usize,
     max_depth: u32,
 ) callconv(.c) ?*Document {
-    if (input == null and input_len > 0) return null;
+    last_err.clear();
+    if (input == null and input_len > 0) {
+        last_err.setCode(.invalid_argument);
+        return null;
+    }
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
+    var diag: ztoml.Diagnostic = .{};
     const opts: ztoml.ParseOptions = .{
         .max_depth = if (max_depth == 0) ztoml.DEFAULT_MAX_DEPTH else max_depth,
+        .diagnostic = &diag,
     };
-    const doc_ptr = alloc.create(Document) catch return null;
-    doc_ptr.* = Document.parseWithOptions(alloc, slice, opts) catch {
+    const doc_ptr = alloc.create(Document) catch {
+        last_err.setCode(.out_of_memory);
+        return null;
+    };
+    doc_ptr.* = Document.parseWithOptions(alloc, slice, opts) catch |err| {
         alloc.destroy(doc_ptr);
+        if (diag.code == .ok) diag = .{ .code = ztoml.errorToCode(err) };
+        last_err.set(diag);
         return null;
     };
     return doc_ptr;
@@ -98,8 +174,15 @@ pub export fn ztoml_free(doc: ?*Document) callconv(.c) void {
 }
 
 pub export fn ztoml_stringify(doc: ?*const Document) callconv(.c) ZTomlStr {
-    const d = doc orelse return null_str;
-    const s = d.stringify(alloc) catch return null_str;
+    last_err.clear();
+    const d = doc orelse {
+        last_err.setCode(.invalid_argument);
+        return null_str;
+    };
+    const s = d.stringify(alloc) catch |err| {
+        last_err.setCode(ztoml.errorToCode(err));
+        return null_str;
+    };
     return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
 }
 

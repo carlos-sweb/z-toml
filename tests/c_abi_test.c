@@ -143,10 +143,42 @@ int main(void) {
 
     ztoml_free(doc);
 
-    /* Depth option enforcement */
+    /* Depth option enforcement + thread-local error diagnostics */
     CHECK(ztoml_parse_opts("a = [[[1]]]", 11, 2) == NULL);
+    CHECK(ztoml_last_error_code() == ZTOML_ERR_DEPTH_EXCEEDED);
+    CHECK(strcmp(ztoml_error_name(ZTOML_ERR_DEPTH_EXCEEDED), "DEPTH_EXCEEDED") == 0);
+    CHECK(strstr(ztoml_last_error_message(), "DEPTH_EXCEEDED") != NULL);
+    ztoml_error_info_t einfo;
+    CHECK(ztoml_last_error_info(&einfo));
+    CHECK(einfo.code == ZTOML_ERR_DEPTH_EXCEEDED);
+    CHECK(strcmp(einfo.name, "DEPTH_EXCEEDED") == 0);
+    CHECK(einfo.line == 1 && einfo.column >= 1);
+    CHECK(!ztoml_last_error_info(NULL));
+
+    /* Validate populates last error on failure and clears on success */
+    const char *dup = "port = 80\nport = 90\n";
+    CHECK(!ztoml_validate(dup, strlen(dup)));
+    CHECK(ztoml_last_error_info(&einfo));
+    CHECK(einfo.code == ZTOML_ERR_DUPLICATE_KEY);
+    CHECK(strcmp(einfo.name, "DUPLICATE_KEY") == 0);
+    CHECK(einfo.line == 2);
+
+    const char *bad_dt = "d = 2024-02-30\n";
+    CHECK(ztoml_parse(bad_dt, strlen(bad_dt)) == NULL);
+    CHECK(ztoml_last_error_code() == ZTOML_ERR_INVALID_DATETIME);
+    CHECK(strcmp(ztoml_error_name(ZTOML_ERR_INVALID_DATETIME), "INVALID_DATETIME") == 0);
+
+    CHECK(!ztoml_validate(NULL, 5));
+    CHECK(ztoml_last_error_code() == ZTOML_ERR_INVALID_ARGUMENT);
+
+    CHECK(ztoml_stringify(NULL).ptr == NULL);
+    CHECK(ztoml_last_error_code() == ZTOML_ERR_INVALID_ARGUMENT);
+
     ZTomlDocument *d_ok = ztoml_parse_opts("a = [[[1]]]", 11, 8);
     CHECK(d_ok != NULL);
+    CHECK(ztoml_last_error_code() == ZTOML_ERR_OK);
+    CHECK(!ztoml_last_error_info(&einfo));
+    CHECK(einfo.code == ZTOML_ERR_OK && strcmp(einfo.name, "OK") == 0);
     ztoml_free(d_ok);
 
     printf("z-toml C-ABI assertions OK!\n");
