@@ -1,18 +1,12 @@
-//! A pure-Zig, high-performance, TOML 1.0.0 compliant parser, validator, and
-//! serializer with both a native arena-backed `Document` API and a `z-value`
-//! `JSValue` bridge.
+//! Zero-dependency, pure-Zig, SIMD-accelerated TOML 1.0.0 compliant parser,
+//! validator, and serializer.
 //!
 //! ## Zig-Native API (`Document` / `Value` / `DateTime`)
-//! - `Document.parse(allocator, text)` / `Document.parseWithOptions(...)`
+//! - `parse(allocator, text)` / `parseWithOptions(allocator, text, options)`
 //! - `doc.root()` -> `Value` (`get`, `at`, `asInt`, `asFloat`, `asString`,
 //!   `asBool`, `asDateTime`, `tableIterator`, `arrayIterator`)
 //! - `doc.stringify(allocator)` / `doc.stringifyInto(allocator, &buf)`
-//! - `doc.toJSValue(allocator)`
-//! - `validate(allocator, text)` / `validateWithOptions(...)`
-//!
-//! ## `JSValue` Bridge API (compatible with `z-run` and `z-value`)
-//! - `parse(allocator, text)` / `parseWithOptions(allocator, text, options)`
-//! - `stringify(allocator, value)`
+//! - `validate(allocator, text)` / `validateWithOptions(allocator, text, options)`
 
 const std = @import("std");
 
@@ -21,7 +15,9 @@ pub const number_parse = @import("number_parse.zig");
 pub const number_fmt = @import("number_fmt.zig");
 pub const datetime = @import("datetime.zig");
 pub const document = @import("document.zig");
-pub const jsvalue_bridge = @import("jsvalue_bridge.zig");
+
+pub const version = "1.0.0";
+pub const abi_version: u32 = 1;
 
 pub const TomlError = document.TomlError;
 pub const DEFAULT_MAX_DEPTH = document.DEFAULT_MAX_DEPTH;
@@ -34,12 +30,10 @@ pub const Node = document.Node;
 pub const DateTime = datetime.DateTime;
 pub const DateTimeKind = datetime.DateTimeKind;
 
+pub const parse = Document.parse;
+pub const parseWithOptions = Document.parseWithOptions;
 pub const validate = document.validate;
 pub const validateWithOptions = document.validateWithOptions;
-
-pub const parse = jsvalue_bridge.parse;
-pub const parseWithOptions = jsvalue_bridge.parseWithOptions;
-pub const stringify = jsvalue_bridge.stringify;
 
 test {
     std.testing.refAllDecls(@This());

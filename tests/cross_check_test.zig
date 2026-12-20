@@ -2,14 +2,11 @@ const std = @import("std");
 const testing = std.testing;
 const ztoml = @import("ztoml");
 
-// Cross-checked against Python's `tomllib.load()` on the same document
-// (see the audit session that added this file) -- every assertion below
-// matches tomllib's parsed structure exactly, for everything in this
-// module's supported subset.
+// Cross-checked against Python's `tomllib.load()` on the same document.
 const sample =
     \\name = "z-toml"
     \\version = "0.1.0"
-    \\description = "A pure-Zig TOML subset parser"
+    \\description = "A pure-Zig TOML 1.0.0 parser"
     \\keywords = ["toml", "config", "zig"]
     \\edition = 2021
     \\rating = 4.5
@@ -19,8 +16,8 @@ const sample =
     \\license = "MIT"
     \\
     \\[dependencies]
-    \\zvalue = { path = "../z-value", version = "0.1.0" }
-    \\znumber = { path = "../z-number" }
+    \\alpha = { path = "../alpha", version = "0.1.0" }
+    \\beta = { path = "../beta" }
     \\
     \\[[bin]]
     \\name = "cli"
@@ -36,25 +33,26 @@ test "cross-check: sample document matches Python tomllib's structure" {
     var doc = try ztoml.parse(allocator, sample);
     defer doc.deinit();
 
-    try testing.expectEqualStrings("z-toml", doc.asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqualStrings("0.1.0", doc.asObject().value.get("version").?.asString().value.data);
-    try testing.expectEqual(@as(f64, 2021), doc.asObject().value.get("edition").?.asNumber());
-    try testing.expectEqual(@as(f64, 4.5), doc.asObject().value.get("rating").?.asNumber());
+    const r = doc.root();
+    try testing.expectEqualStrings("z-toml", r.get("name").?.asString().?);
+    try testing.expectEqualStrings("0.1.0", r.get("version").?.asString().?);
+    try testing.expectEqual(@as(i64, 2021), r.get("edition").?.asInt().?);
+    try testing.expectEqual(@as(f64, 4.5), r.get("rating").?.asFloat().?);
 
-    const keywords = doc.asObject().value.get("keywords").?.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 3), keywords.len);
-    try testing.expectEqualStrings("toml", keywords[0].asString().value.data);
-    try testing.expectEqualStrings("zig", keywords[2].asString().value.data);
+    const keywords = r.get("keywords").?;
+    try testing.expectEqual(@as(usize, 3), keywords.len());
+    try testing.expectEqualStrings("toml", keywords.at(0).?.asString().?);
+    try testing.expectEqualStrings("zig", keywords.at(2).?.asString().?);
 
-    const authors = doc.asObject().value.get("package").?.asObject().value.get("metadata").?.asObject().value.get("authors").?.asArray().value.toSlice();
-    try testing.expectEqualStrings("carlos", authors[0].asString().value.data);
+    const authors = r.get("package").?.get("metadata").?.get("authors").?;
+    try testing.expectEqualStrings("carlos", authors.at(0).?.asString().?);
 
-    const zvalue_dep = doc.asObject().value.get("dependencies").?.asObject().value.get("zvalue").?;
-    try testing.expectEqualStrings("../z-value", zvalue_dep.asObject().value.get("path").?.asString().value.data);
-    try testing.expectEqualStrings("0.1.0", zvalue_dep.asObject().value.get("version").?.asString().value.data);
+    const alpha_dep = r.get("dependencies").?.get("alpha").?;
+    try testing.expectEqualStrings("../alpha", alpha_dep.get("path").?.asString().?);
+    try testing.expectEqualStrings("0.1.0", alpha_dep.get("version").?.asString().?);
 
-    const bins = doc.asObject().value.get("bin").?.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 2), bins.len);
-    try testing.expectEqualStrings("cli", bins[0].asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqualStrings("worker", bins[1].asObject().value.get("name").?.asString().value.data);
+    const bins = r.get("bin").?;
+    try testing.expectEqual(@as(usize, 2), bins.len());
+    try testing.expectEqualStrings("cli", bins.at(0).?.get("name").?.asString().?);
+    try testing.expectEqualStrings("worker", bins.at(1).?.get("name").?.asString().?);
 }

@@ -23,9 +23,7 @@ const CASE_IDS = [
 ];
 
 const ENGINES = [
-  { id: 'ztoml_doc',   label: 'ztoml_doc', cmd: path.join(binDir, 'ztoml_xbench'),  args: [corpusDir, '--mode', 'doc'] },
-  { id: 'ztoml_gpa',   label: 'ztoml_gpa', cmd: path.join(binDir, 'ztoml_xbench'),  args: [corpusDir, '--mode', 'gpa'] },
-  { id: 'ztoml_arena', label: 'ztoml_arn', cmd: path.join(binDir, 'ztoml_xbench'),  args: [corpusDir, '--mode', 'arena'] },
+  { id: 'ztoml_doc',   label: 'ztoml',     cmd: path.join(binDir, 'ztoml_xbench'),  args: [corpusDir] },
   { id: 'tomlc17',     label: 'tomlc17',   cmd: path.join(binDir, 'tomlc17_bench'), args: [corpusDir] },
   { id: 'tomlpp',      label: 'toml++',    cmd: path.join(binDir, 'tomlpp_bench'),  args: [corpusDir] },
   { id: 'toml_rs',     label: 'toml_rs',   cmd: path.join(binDir, 'toml_rs_bench'), args: [corpusDir] },

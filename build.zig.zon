@@ -1,20 +1,17 @@
 .{
     .name = .ztoml,
-    .version = "0.3.4",
+    .version = "1.0.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x46c18c3ce8d905bb,
-    .description = "Pure-Zig, SIMD-accelerated, TOML 1.0.0 compliant parser, validator, and serializer",
+    .description = "Zero-dependency, pure-Zig, SIMD-accelerated TOML 1.0.0 parser, validator, serializer, and C-ABI v1 library",
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "include/",
         "src/",
         "tests/",
+        "LICENSE",
         "README.md",
     },
-    .dependencies = .{
-        .zvalue = .{
-            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.16.tar.gz",
-            .hash = "zvalue-0.1.0-DI9AtXHMAQDJim72dFVJfYr4S9ZLV53DzU-7JE2RXFJo",
-        },
-    },
+    .dependencies = .{},
 }

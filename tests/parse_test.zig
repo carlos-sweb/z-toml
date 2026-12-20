@@ -1,10 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
 const ztoml = @import("ztoml");
-const zvalue = @import("zvalue");
-const JSValue = zvalue.JSValue;
 
-test "root-level key/value pairs: bool/number/string typing" {
+test "root-level key/value pairs: bool/int/float/string typing" {
     const allocator = testing.allocator;
     var doc = try ztoml.parse(allocator,
         \\name = "app"
@@ -14,12 +12,13 @@ test "root-level key/value pairs: bool/number/string typing" {
         \\disabled = false
     );
     defer doc.deinit();
-    try testing.expect(doc.isObject());
-    try testing.expectEqualStrings("app", doc.asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqual(@as(f64, 8080), doc.asObject().value.get("port").?.asNumber());
-    try testing.expectEqual(@as(f64, 3.14), doc.asObject().value.get("ratio").?.asNumber());
-    try testing.expectEqual(true, doc.asObject().value.get("active").?.asBool());
-    try testing.expectEqual(false, doc.asObject().value.get("disabled").?.asBool());
+    const r = doc.root();
+    try testing.expectEqual(ztoml.ValueTag.table, r.tag());
+    try testing.expectEqualStrings("app", r.get("name").?.asString().?);
+    try testing.expectEqual(@as(i64, 8080), r.get("port").?.asInt().?);
+    try testing.expectEqual(@as(f64, 3.14), r.get("ratio").?.asFloat().?);
+    try testing.expectEqual(true, r.get("active").?.asBool().?);
+    try testing.expectEqual(false, r.get("disabled").?.asBool().?);
 }
 
 test "comments and blank lines are ignored" {
@@ -32,8 +31,8 @@ test "comments and blank lines are ignored" {
         \\b = 2
     );
     defer doc.deinit();
-    try testing.expectEqual(@as(f64, 1), doc.asObject().value.get("a").?.asNumber());
-    try testing.expectEqual(@as(f64, 2), doc.asObject().value.get("b").?.asNumber());
+    try testing.expectEqual(@as(i64, 1), doc.root().get("a").?.asInt().?);
+    try testing.expectEqual(@as(i64, 2), doc.root().get("b").?.asInt().?);
 }
 
 test "integers: underscores and hex/octal/binary" {
@@ -46,11 +45,12 @@ test "integers: underscores and hex/octal/binary" {
         \\bin = 0b1010
     );
     defer doc.deinit();
-    try testing.expectEqual(@as(f64, 1000000), doc.asObject().value.get("decimal").?.asNumber());
-    try testing.expectEqual(@as(f64, -42), doc.asObject().value.get("neg").?.asNumber());
-    try testing.expectEqual(@as(f64, 255), doc.asObject().value.get("hex").?.asNumber());
-    try testing.expectEqual(@as(f64, 15), doc.asObject().value.get("oct").?.asNumber());
-    try testing.expectEqual(@as(f64, 10), doc.asObject().value.get("bin").?.asNumber());
+    const r = doc.root();
+    try testing.expectEqual(@as(i64, 1_000_000), r.get("decimal").?.asInt().?);
+    try testing.expectEqual(@as(i64, -42), r.get("neg").?.asInt().?);
+    try testing.expectEqual(@as(i64, 255), r.get("hex").?.asInt().?);
+    try testing.expectEqual(@as(i64, 15), r.get("oct").?.asInt().?);
+    try testing.expectEqual(@as(i64, 10), r.get("bin").?.asInt().?);
 }
 
 test "floats: exponents, underscores, inf/nan" {
@@ -63,45 +63,48 @@ test "floats: exponents, underscores, inf/nan" {
         \\e = nan
     );
     defer doc.deinit();
-    try testing.expectEqual(@as(f64, 1.5e10), doc.asObject().value.get("a").?.asNumber());
-    try testing.expectEqual(@as(f64, 1000.5), doc.asObject().value.get("b").?.asNumber());
-    try testing.expect(std.math.isPositiveInf(doc.asObject().value.get("c").?.asNumber()));
-    try testing.expect(std.math.isNegativeInf(doc.asObject().value.get("d").?.asNumber()));
-    try testing.expect(std.math.isNan(doc.asObject().value.get("e").?.asNumber()));
+    const r = doc.root();
+    try testing.expectEqual(@as(f64, 1.5e10), r.get("a").?.asFloat().?);
+    try testing.expectEqual(@as(f64, 1000.5), r.get("b").?.asFloat().?);
+    try testing.expect(std.math.isPositiveInf(r.get("c").?.asFloat().?));
+    try testing.expect(std.math.isNegativeInf(r.get("d").?.asFloat().?));
+    try testing.expect(std.math.isNan(r.get("e").?.asFloat().?));
 }
 
-test "basic strings decode JSON-style escapes" {
+test "basic strings decode TOML 1.0.0 escapes and allow literal tabs" {
     const allocator = testing.allocator;
-    var doc = try ztoml.parse(allocator, "s = \"a\\nb\\tc\\\"d\\\\e\"");
+    var doc = try ztoml.parse(allocator, "s = \"a\\nb\\tc\\\"d\\\\e\"\nt = \"col1\tcol2\"");
     defer doc.deinit();
-    try testing.expectEqualStrings("a\nb\tc\"d\\e", doc.asObject().value.get("s").?.asString().value.data);
+    try testing.expectEqualStrings("a\nb\tc\"d\\e", doc.root().get("s").?.asString().?);
+    try testing.expectEqualStrings("col1\tcol2", doc.root().get("t").?.asString().?);
 }
 
-test "literal strings are verbatim (no escapes)" {
+test "literal strings are verbatim (no escapes) and allow literal tabs" {
     const allocator = testing.allocator;
-    var doc = try ztoml.parse(allocator, "s = 'a\\nb'");
+    var doc = try ztoml.parse(allocator, "s = 'a\\nb'\nt = 'x\ty'");
     defer doc.deinit();
-    try testing.expectEqualStrings("a\\nb", doc.asObject().value.get("s").?.asString().value.data);
+    try testing.expectEqualStrings("a\\nb", doc.root().get("s").?.asString().?);
+    try testing.expectEqualStrings("x\ty", doc.root().get("t").?.asString().?);
 }
 
 test "multi-line basic and literal strings are supported per TOML 1.0.0" {
     const allocator = testing.allocator;
     var doc1 = try ztoml.parse(allocator, "s = \"\"\"hi\"\"\"");
     defer doc1.deinit();
-    try testing.expectEqualStrings("hi", doc1.asObject().value.get("s").?.asString().value.data);
+    try testing.expectEqualStrings("hi", doc1.root().get("s").?.asString().?);
 
     var doc2 = try ztoml.parse(allocator, "s = '''hi'''");
     defer doc2.deinit();
-    try testing.expectEqualStrings("hi", doc2.asObject().value.get("s").?.asString().value.data);
+    try testing.expectEqualStrings("hi", doc2.root().get("s").?.asString().?);
 }
 
 test "dotted keys create nested tables" {
     const allocator = testing.allocator;
     var doc = try ztoml.parse(allocator, "a.b.c = 1");
     defer doc.deinit();
-    const a = doc.asObject().value.get("a").?;
-    const b = a.asObject().value.get("b").?;
-    try testing.expectEqual(@as(f64, 1), b.asObject().value.get("c").?.asNumber());
+    const a = doc.root().get("a").?;
+    const b = a.get("b").?;
+    try testing.expectEqual(@as(i64, 1), b.get("c").?.asInt().?);
 }
 
 test "standard table headers, including dotted ones" {
@@ -115,11 +118,11 @@ test "standard table headers, including dotted ones" {
         \\enabled = true
     );
     defer doc.deinit();
-    const server = doc.asObject().value.get("server").?;
-    try testing.expectEqualStrings("localhost", server.asObject().value.get("host").?.asString().value.data);
-    try testing.expectEqual(@as(f64, 8080), server.asObject().value.get("port").?.asNumber());
-    const tls = server.asObject().value.get("tls").?;
-    try testing.expectEqual(true, tls.asObject().value.get("enabled").?.asBool());
+    const server = doc.root().get("server").?;
+    try testing.expectEqualStrings("localhost", server.get("host").?.asString().?);
+    try testing.expectEqual(@as(i64, 8080), server.get("port").?.asInt().?);
+    const tls = server.get("tls").?;
+    try testing.expectEqual(true, tls.get("enabled").?.asBool().?);
 }
 
 test "arrays of tables" {
@@ -132,12 +135,11 @@ test "arrays of tables" {
         \\name = "banana"
     );
     defer doc.deinit();
-    const fruit = doc.asObject().value.get("fruit").?;
-    try testing.expect(fruit.isArray());
-    const items = fruit.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expectEqualStrings("apple", items[0].asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqualStrings("banana", items[1].asObject().value.get("name").?.asString().value.data);
+    const fruit = doc.root().get("fruit").?;
+    try testing.expectEqual(ztoml.ValueTag.array, fruit.tag());
+    try testing.expectEqual(@as(usize, 2), fruit.len());
+    try testing.expectEqualStrings("apple", fruit.at(0).?.get("name").?.asString().?);
+    try testing.expectEqualStrings("banana", fruit.at(1).?.get("name").?.asString().?);
 }
 
 test "a table nested under the last entry of an array of tables" {
@@ -150,10 +152,10 @@ test "a table nested under the last entry of an array of tables" {
         \\color = "red"
     );
     defer doc.deinit();
-    const items = doc.asObject().value.get("fruit").?.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 1), items.len);
-    const physical = items[0].asObject().value.get("physical").?;
-    try testing.expectEqualStrings("red", physical.asObject().value.get("color").?.asString().value.data);
+    const fruit = doc.root().get("fruit").?;
+    try testing.expectEqual(@as(usize, 1), fruit.len());
+    const physical = fruit.at(0).?.get("physical").?;
+    try testing.expectEqualStrings("red", physical.get("color").?.asString().?);
 }
 
 test "arrays: multi-line with comments and trailing comma" {
@@ -166,28 +168,32 @@ test "arrays: multi-line with comments and trailing comma" {
         \\]
     );
     defer doc.deinit();
-    const items = doc.asObject().value.get("nums").?.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 3), items.len);
-    try testing.expectEqual(@as(f64, 1), items[0].asNumber());
-    try testing.expectEqual(@as(f64, 3), items[2].asNumber());
+    const nums = doc.root().get("nums").?;
+    try testing.expectEqual(@as(usize, 3), nums.len());
+    try testing.expectEqual(@as(i64, 1), nums.at(0).?.asInt().?);
+    try testing.expectEqual(@as(i64, 3), nums.at(2).?.asInt().?);
 }
 
 test "inline tables, including nested dotted keys" {
     const allocator = testing.allocator;
     var doc = try ztoml.parse(allocator, "point = { x = 1, y = 2 }");
     defer doc.deinit();
-    const point = doc.asObject().value.get("point").?;
-    try testing.expectEqual(@as(f64, 1), point.asObject().value.get("x").?.asNumber());
-    try testing.expectEqual(@as(f64, 2), point.asObject().value.get("y").?.asNumber());
+    const point = doc.root().get("point").?;
+    try testing.expectEqual(@as(i64, 1), point.get("x").?.asInt().?);
+    try testing.expectEqual(@as(i64, 2), point.get("y").?.asInt().?);
 }
 
-test "date/time-shaped scalars parse as plain strings (documented gap)" {
+test "native TOML 1.0.0 offset datetime" {
     const allocator = testing.allocator;
     var doc = try ztoml.parse(allocator, "d = 1979-05-27T07:32:00Z");
     defer doc.deinit();
-    const d = doc.asObject().value.get("d").?;
-    try testing.expect(d.isString());
-    try testing.expectEqualStrings("1979-05-27T07:32:00Z", d.asString().value.data);
+    const d = doc.root().get("d").?;
+    try testing.expectEqual(ztoml.ValueTag.offset_datetime, d.tag());
+    const dt = d.asDateTime().?;
+    try testing.expectEqual(@as(u16, 1979), dt.year);
+    try testing.expectEqual(@as(u8, 5), dt.month);
+    try testing.expectEqual(@as(u8, 27), dt.day);
+    try testing.expect(dt.is_utc_z);
 }
 
 test "invalid input is a catchable parse error, not a crash" {

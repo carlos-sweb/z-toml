@@ -259,9 +259,10 @@ pub const Document = struct {
 
         // Copy input into arena with 32 bytes of trailing zero padding so
         // every SIMD 32-byte load at `pos <= input.len` is in-bounds.
-        const padded = try aa.alloc(u8, input.len + simd.PAD_BYTES);
+        const padded_len = std.math.add(usize, input.len, simd.PAD_BYTES) catch return TomlError.OutOfMemory;
+        const padded = try aa.alloc(u8, padded_len);
         if (input.len > 0) @memcpy(padded[0..input.len], input);
-        @memset(padded[input.len .. input.len + simd.PAD_BYTES], 0);
+        @memset(padded[input.len..padded_len], 0);
 
         var parser = Parser{
             .aa = aa,
@@ -347,11 +348,6 @@ pub const Document = struct {
         defer w.deinit();
         try w.writeDocument();
         w.flush();
-    }
-
-    /// Convert this `Document` into a `zvalue.JSValue` object tree.
-    pub fn toJSValue(self: *const Document, allocator: Allocator) TomlError!@import("zvalue").JSValue {
-        return @import("jsvalue_bridge.zig").documentToJSValue(self, allocator);
     }
 };
 
@@ -701,9 +697,8 @@ const Parser = struct {
         var pos = self.pos + 1; // skip opening '"'
         const start = pos;
 
-        // Fast zero-copy scan.
+        // Fast zero-copy scan (SIMD scanner skips allowed `\t` internally).
         var has_non_ascii = false;
-        var has_tab = false;
         while (true) {
             const res = simd.findBasicStringSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
@@ -720,13 +715,8 @@ const Parser = struct {
                     .offset = @intCast(start),
                     .len = @intCast(slen),
                     .in_str_buf = false,
-                    .clean = !has_tab,
+                    .clean = true,
                 };
-            }
-            if (c == '\t') {
-                has_tab = true;
-                pos += 1;
-                continue;
             }
             if (c == '\\') {
                 break; // fall through to slow escape-decoding path
@@ -839,10 +829,6 @@ const Parser = struct {
                     .in_str_buf = false,
                     .clean = false, // may contain `"` or `\` or `\t`
                 };
-            }
-            if (c == '\t') {
-                pos += 1;
-                continue;
             }
             if (c == '\n' or c == '\r') return TomlError.UnterminatedString;
             return TomlError.UnexpectedToken;
@@ -1774,8 +1760,13 @@ const Writer = struct {
         }
     }
 
+    inline fn checkedNeed(len: usize, mult: usize, add: usize) TomlError!usize {
+        const scaled = std.math.mul(usize, len, mult) catch return TomlError.OutOfMemory;
+        return std.math.add(usize, scaled, add) catch return TomlError.OutOfMemory;
+    }
+
     inline fn writeKey(self: *Writer, ref: KeyRef) TomlError!void {
-        const need = if (ref.is_bare) @as(usize, ref.len) else @as(usize, ref.len) * 6 + 2;
+        const need = if (ref.is_bare) @as(usize, ref.len) else try checkedNeed(ref.len, 6, 34);
         try self.ensure(need);
         self.writeKeyUnchecked(ref);
     }
@@ -1825,10 +1816,10 @@ const Writer = struct {
             .string => {
                 const s = self.doc.resolveString(n);
                 if (n.stringIsClean()) {
-                    try self.ensure(s.len + 2);
+                    try self.ensure(try checkedNeed(s.len, 1, 2));
                     self.dst = simd.writeCleanStringRaw(self.dst, s);
                 } else {
-                    try self.ensure(s.len * 6 + 2);
+                    try self.ensure(try checkedNeed(s.len, 6, 34));
                     self.dst = simd.writeQuotedStringRaw(self.dst, s);
                 }
             },
@@ -1878,7 +1869,10 @@ const Writer = struct {
                 const e = entries[top.idx];
                 const need_comma = top.idx != 0;
                 top.idx += 1;
-                const k_need = (if (e.key.is_bare) @as(usize, e.key.len) else @as(usize, e.key.len) * 6 + 2) + 5;
+                const k_need = if (e.key.is_bare)
+                    try checkedNeed(e.key.len, 1, 5)
+                else
+                    try checkedNeed(e.key.len, 6, 39);
                 try self.ensure(k_need);
                 if (need_comma) {
                     self.dst[0] = ',';
@@ -1932,7 +1926,7 @@ const Writer = struct {
                         .string => {
                             const s = self.doc.resolveString(child);
                             if (child.stringIsClean()) {
-                                try self.ensure(s.len + 4);
+                                try self.ensure(try checkedNeed(s.len, 1, 4));
                                 if (need_comma) {
                                     self.dst[0] = ',';
                                     self.dst[1] = ' ';
@@ -1940,7 +1934,7 @@ const Writer = struct {
                                 }
                                 self.dst = simd.writeCleanStringRaw(self.dst, s);
                             } else {
-                                try self.ensure(s.len * 6 + 4);
+                                try self.ensure(try checkedNeed(s.len, 6, 36));
                                 if (need_comma) {
                                     self.dst[0] = ',';
                                     self.dst[1] = ' ';
@@ -1993,7 +1987,10 @@ const Writer = struct {
             const tag = cn.rawTag();
             if (tag == .table) continue;
             if ((tag == .array or tag == .array_of_tables) and self.isSerializableAot(e.node_idx)) continue;
-            const k_need = (if (e.key.is_bare) @as(usize, e.key.len) else @as(usize, e.key.len) * 6 + 2) + 4;
+            const k_need = if (e.key.is_bare)
+                try checkedNeed(e.key.len, 1, 4)
+            else
+                try checkedNeed(e.key.len, 6, 38);
             try self.ensure(k_need);
             self.writeKeyUnchecked(e.key);
             self.dst[0] = ' ';

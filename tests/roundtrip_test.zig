@@ -1,8 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
 const ztoml = @import("ztoml");
-const zvalue = @import("zvalue");
-const JSValue = zvalue.JSValue;
 
 test "parse -> stringify -> parse is stable (Cargo.toml-shaped document)" {
     const allocator = testing.allocator;
@@ -23,19 +21,20 @@ test "parse -> stringify -> parse is stable (Cargo.toml-shaped document)" {
     var doc1 = try ztoml.parse(allocator, src);
     defer doc1.deinit();
 
-    const out = try ztoml.stringify(allocator, doc1);
+    const out = try doc1.stringify(allocator);
     defer allocator.free(out);
 
     var doc2 = try ztoml.parse(allocator, out);
     defer doc2.deinit();
 
-    try testing.expectEqualStrings("app", doc2.asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqualStrings("1.0.0", doc2.asObject().value.get("version").?.asString().value.data);
-    const server = doc2.asObject().value.get("server").?;
-    try testing.expectEqualStrings("localhost", server.asObject().value.get("host").?.asString().value.data);
-    try testing.expectEqual(@as(f64, 8080), server.asObject().value.get("port").?.asNumber());
-    const fruit = doc2.asObject().value.get("fruit").?.asArray().value.toSlice();
-    try testing.expectEqual(@as(usize, 2), fruit.len);
-    try testing.expectEqualStrings("apple", fruit[0].asObject().value.get("name").?.asString().value.data);
-    try testing.expectEqualStrings("banana", fruit[1].asObject().value.get("name").?.asString().value.data);
+    const r = doc2.root();
+    try testing.expectEqualStrings("app", r.get("name").?.asString().?);
+    try testing.expectEqualStrings("1.0.0", r.get("version").?.asString().?);
+    const server = r.get("server").?;
+    try testing.expectEqualStrings("localhost", server.get("host").?.asString().?);
+    try testing.expectEqual(@as(i64, 8080), server.get("port").?.asInt().?);
+    const fruit = r.get("fruit").?;
+    try testing.expectEqual(@as(usize, 2), fruit.len());
+    try testing.expectEqualStrings("apple", fruit.at(0).?.get("name").?.asString().?);
+    try testing.expectEqualStrings("banana", fruit.at(1).?.get("name").?.asString().?);
 }

@@ -1,8 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
 const ztoml = @import("ztoml");
-const zvalue = @import("zvalue");
-const JSValue = zvalue.JSValue;
 
 test "hardening: adversarial 10,000-level nested arrays return DepthExceeded without stack overflow" {
     const allocator = testing.allocator;
@@ -51,34 +49,6 @@ test "hardening: custom max_depth allows exact boundary and rejects +1" {
         ztoml.TomlError.DepthExceeded,
         ztoml.Document.parseWithOptions(allocator, "a = [[[[1]]]]", .{ .max_depth = 3 }),
     );
-}
-
-test "hardening: circular JSValue structures return CircularStructure on stringify" {
-    const allocator = testing.allocator;
-
-    // Self-referential object as subtable
-    {
-        var obj = try JSValue.newObject(allocator);
-        try obj.asObject().value.set("self", obj);
-        defer {
-            _ = obj.asObject().value.delete("self") catch {};
-            obj.deinit();
-        }
-        try testing.expectError(ztoml.TomlError.CircularStructure, ztoml.stringify(allocator, obj));
-    }
-
-    // Self-referential array inside object
-    {
-        var root = try JSValue.newObject(allocator);
-        var arr = try JSValue.newArray(allocator);
-        _ = try arr.asArray().value.push(arr);
-        try root.asObject().value.set("loop", arr);
-        defer {
-            _ = arr.asArray().value.pop();
-            root.deinit();
-        }
-        try testing.expectError(ztoml.TomlError.CircularStructure, ztoml.stringify(allocator, root));
-    }
 }
 
 test "hardening: all 4 TOML 1.0.0 DateTime types and leap-year rules" {
@@ -231,15 +201,6 @@ test "hardening: OOM injection (checkAllAllocationFailures) has zero memory leak
             var doc = try ztoml.Document.parse(alloc, sample);
             defer doc.deinit();
             const out = try doc.stringify(alloc);
-            defer alloc.free(out);
-        }
-    }.run, .{});
-
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn run(alloc: std.mem.Allocator) !void {
-            var val = try ztoml.parse(alloc, sample);
-            defer val.deinit();
-            const out = try ztoml.stringify(alloc, val);
             defer alloc.free(out);
         }
     }.run, .{});

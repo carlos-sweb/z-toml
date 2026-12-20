@@ -457,8 +457,8 @@ pub inline fn writeQuotedStringRaw(dst_in: [*]u8, src: []const u8) [*]u8 {
     return dst + 1;
 }
 
-/// Write a clean string (known to contain no `"`, `\`, `< 0x20`, or `0x7F`)
-/// directly via inline vector copies.
+/// Write a clean TOML basic string (known to contain no `"`, `\`, forbidden
+/// control bytes `< 0x20` except `\t`, or `0x7F`) directly via inline vector copies.
 pub inline fn writeCleanStringRaw(dst_in: [*]u8, src: []const u8) [*]u8 {
     var dst = dst_in;
     dst[0] = '"';
