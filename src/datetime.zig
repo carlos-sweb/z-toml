@@ -33,6 +33,8 @@ pub const DateTime = struct {
     nanosecond: u32 = 0,
     /// For `.offset_datetime`: `true` if `Z`/`z`, `false` if explicit `±HH:MM`.
     is_utc_z: bool = false,
+    /// For `.offset_datetime`: `true` if explicit `-00:00` (RFC 3339 unknown local offset).
+    is_neg_zero_offset: bool = false,
     /// For `.offset_datetime` when `!is_utc_z`: offset in minutes (`-1439..+1439`).
     offset_minutes: i16 = 0,
 
@@ -40,6 +42,8 @@ pub const DateTime = struct {
     pub inline fn packMetaUpper(self: DateTime) u64 {
         const tz_enc: u64 = if (self.is_utc_z)
             0
+        else if (self.is_neg_zero_offset)
+            2880
         else
             @as(u64, @intCast(@as(i32, self.offset_minutes) + 1440));
         return (@as(u64, self.frac_digits) << 4) |
@@ -64,7 +68,8 @@ pub const DateTime = struct {
             .minute = @intCast((meta >> 36) & 0x3F),
             .second = @intCast((meta >> 42) & 0x3F),
             .is_utc_z = tz_enc == 0,
-            .offset_minutes = if (tz_enc == 0) 0 else @intCast(@as(i32, @intCast(tz_enc)) - 1440),
+            .is_neg_zero_offset = tz_enc == 2880,
+            .offset_minutes = if (tz_enc == 0 or tz_enc == 2880) 0 else @intCast(@as(i32, @intCast(tz_enc)) - 1440),
             .nanosecond = @intCast(payload_u),
         };
     }
@@ -111,7 +116,7 @@ pub const DateTime = struct {
                 dst[0] = 'Z';
                 dst += 1;
             } else {
-                const neg = self.offset_minutes < 0;
+                const neg = self.is_neg_zero_offset or self.offset_minutes < 0;
                 const abs_m: u16 = @intCast(if (neg) -@as(i32, self.offset_minutes) else @as(i32, self.offset_minutes));
                 dst[0] = if (neg) '-' else '+';
                 dst = write2(dst + 1, @intCast(abs_m / 60));
@@ -201,6 +206,7 @@ pub fn parseSlice(raw: []const u8) DateTimeError!DateTime {
         if (oh > 23 or om > 59) return error.InvalidDateTime;
         const total: i16 = @intCast(@as(i32, oh) * 60 + @as(i32, om));
         dt.is_utc_z = false;
+        dt.is_neg_zero_offset = tz[0] == '-' and total == 0;
         dt.offset_minutes = if (tz[0] == '-') -total else total;
         return dt;
     }
@@ -276,6 +282,15 @@ test "datetime: parse, pack/unpack, format, and Gregorian validation" {
     const lt = try parseSlice("07:32:00.5");
     try testing.expectEqual(DateTimeKind.local_time, lt.kind);
     try testing.expectEqual(@as(u32, 500_000_000), lt.nanosecond);
+
+    // Preserve RFC 3339 `-00:00` offset across pack/unpack/writeRaw.
+    const neg_zero = try parseSlice("1979-05-27T07:32:00-00:00");
+    try testing.expect(neg_zero.is_neg_zero_offset);
+    try testing.expectEqual(@as(i16, 0), neg_zero.offset_minutes);
+    const nz_unpacked = DateTime.unpack(.offset_datetime, neg_zero.packMetaUpper(), neg_zero.nanosecond);
+    try testing.expectEqual(neg_zero, nz_unpacked);
+    const nz_end = nz_unpacked.writeRaw(&buf);
+    try testing.expectEqualStrings("1979-05-27T07:32:00-00:00", buf[0 .. @intFromPtr(nz_end) - @intFromPtr(&buf)]);
 
     // Invalid dates & times
     try testing.expectError(error.InvalidDateTime, parseSlice("2023-02-29")); // non-leap

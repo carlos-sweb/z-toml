@@ -136,7 +136,7 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
     var sig: u64 = 0;
     var digits: u32 = 0;
     var truncated = false;
-    var exp10: i32 = 0;
+    var exp10: i64 = 0;
 
     if (first == '0') {
         p += 1;
@@ -158,7 +158,7 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
                     digits += 1;
                 } else {
                     truncated = true;
-                    if (exp10 < 10000) exp10 += 1;
+                    if (exp10 < 1_000_000_000) exp10 += 1;
                 }
             } else if (c == '_') {
                 if (prev_us) return error.InvalidNumber;
@@ -198,11 +198,11 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
                 const d: u64 = c - '0';
                 p += 1;
                 if (sig == 0 and d == 0) {
-                    if (exp10 > -10000) exp10 -= 1;
+                    if (exp10 > -1_000_000_000) exp10 -= 1;
                 } else if (digits < 19) {
                     sig = sig * 10 + d;
                     digits += 1;
-                    if (exp10 > -10000) exp10 -= 1;
+                    if (exp10 > -1_000_000_000) exp10 -= 1;
                 } else {
                     truncated = true;
                 }
@@ -228,14 +228,14 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
             p += 1;
         }
         if (p >= raw.len or !isDigit(raw[p])) return error.InvalidNumber;
-        var exp_part: i32 = 0;
+        var exp_part: i64 = 0;
         var prev_us = false;
         while (p < raw.len) {
             const c = raw[p];
             if (isDigit(c)) {
                 prev_us = false;
                 p += 1;
-                if (exp_part < 10000) exp_part = exp_part * 10 + @as(i32, c - '0');
+                if (exp_part < 1_000_000_000) exp_part = exp_part * 10 + @as(i64, c - '0');
             } else if (c == '_') {
                 if (prev_us) return error.InvalidNumber;
                 prev_us = true;
@@ -245,7 +245,11 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
             }
         }
         if (prev_us) return error.InvalidNumber;
-        exp10 += if (exp_neg) -exp_part else exp_part;
+        exp10 = std.math.clamp(
+            exp10 + if (exp_neg) -exp_part else exp_part,
+            -1_000_000_000,
+            1_000_000_000,
+        );
     }
 
     if (!is_float or p != raw.len) return error.InvalidNumber;
@@ -269,7 +273,7 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
                 return .{ .float = if (neg) -f else f };
             }
         }
-        if (eiselLemire(sig, exp10)) |f| {
+        if (eiselLemire(sig, @intCast(exp10))) |f| {
             return .{ .float = if (neg) -f else f };
         }
     }
@@ -278,16 +282,110 @@ fn parseDecimal(raw: []const u8) NumberError!ParsedNumber {
 }
 
 noinline fn parseFloatFallback(raw: []const u8) NumberError!ParsedNumber {
-    // Strip underscores into a stack buffer (handles up to 1024-byte numbers).
+    if (std.mem.indexOfScalar(u8, raw, '_') == null) {
+        const f = std.fmt.parseFloat(f64, raw) catch return error.InvalidNumber;
+        return .{ .float = f };
+    }
+    // Strip underscores into a stack buffer for typical numbers.
     var clean: [1024]u8 = undefined;
     var n: usize = 0;
+    var fits = true;
     for (raw) |c| {
         if (c == '_') continue;
-        if (n >= clean.len) return error.InvalidNumber;
+        if (n >= clean.len) {
+            fits = false;
+            break;
+        }
         clean[n] = c;
         n += 1;
     }
-    const f = std.fmt.parseFloat(f64, clean[0..n]) catch return error.InvalidNumber;
+    if (fits) {
+        const f = std.fmt.parseFloat(f64, clean[0..n]) catch return error.InvalidNumber;
+        return .{ .float = f };
+    }
+
+    // Compact long float literals with underscores: sign + up to 770 significant
+    // digits + optional sticky '1' + adjusted decimal exponent `e<exp>`.
+    var i: usize = 0;
+    var neg = false;
+    var out_len: usize = 0;
+    if (i < raw.len and (raw[i] == '-' or raw[i] == '+')) {
+        if (raw[i] == '-') {
+            neg = true;
+            clean[out_len] = '-';
+            out_len += 1;
+        }
+        i += 1;
+    }
+
+    const max_sig_digits: usize = 770;
+    var sig_digits: usize = 0;
+    var seen_dot = false;
+    var sticky = false;
+    var net_exp: i64 = 0;
+
+    while (i < raw.len) : (i += 1) {
+        const c = raw[i];
+        if (c == '_') continue;
+        if (c == '.') {
+            seen_dot = true;
+            continue;
+        }
+        if (c == 'e' or c == 'E') {
+            i += 1;
+            break;
+        }
+        if (!isDigit(c)) return error.InvalidNumber;
+
+        if (sig_digits == 0 and c == '0') {
+            if (seen_dot and net_exp > -1_000_000_000) net_exp -= 1;
+            continue;
+        }
+        if (sig_digits < max_sig_digits) {
+            clean[out_len] = c;
+            out_len += 1;
+            sig_digits += 1;
+            if (seen_dot and net_exp > -1_000_000_000) net_exp -= 1;
+        } else {
+            if (c != '0') sticky = true;
+            if (!seen_dot and net_exp < 1_000_000_000) net_exp += 1;
+        }
+    }
+
+    if (sig_digits == 0) {
+        return .{ .float = if (neg) -0.0 else 0.0 };
+    }
+    if (sticky) {
+        clean[out_len] = '1';
+        out_len += 1;
+        if (net_exp > -1_000_000_000) net_exp -= 1;
+    }
+
+    if (i < raw.len) {
+        var exp_neg = false;
+        if (raw[i] == '-') {
+            exp_neg = true;
+            i += 1;
+        } else if (raw[i] == '+') {
+            i += 1;
+        }
+        var exp_part: i64 = 0;
+        while (i < raw.len) : (i += 1) {
+            const c = raw[i];
+            if (c == '_') continue;
+            if (!isDigit(c)) return error.InvalidNumber;
+            if (exp_part < 1_000_000_000) exp_part = exp_part * 10 + @as(i64, c - '0');
+        }
+        net_exp = std.math.clamp(
+            net_exp + if (exp_neg) -exp_part else exp_part,
+            -1_000_000_000,
+            1_000_000_000,
+        );
+    }
+
+    const exp_str = std.fmt.bufPrint(clean[out_len..], "e{d}", .{net_exp}) catch return error.InvalidNumber;
+    out_len += exp_str.len;
+    const f = std.fmt.parseFloat(f64, clean[0..out_len]) catch return error.InvalidNumber;
     return .{ .float = f };
 }
 
@@ -367,4 +465,34 @@ test "number_parse: TOML 1.0.0 valid integers, floats, and strict rejections" {
     for (bad) |s| {
         try testing.expectError(error.InvalidNumber, parseSlice(s));
     }
+}
+
+test "number_parse: large fractional zero run with compensating exponent and long float without underscores" {
+    const alloc = testing.allocator;
+
+    // 0.<10000 zeros>1e10001 == 1.0
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "0.");
+    try buf.appendNTimes(alloc, '0', 10_000);
+    try buf.appendSlice(alloc, "1e10001");
+    try testing.expectEqual(ParsedNumber{ .float = 1.0 }, try parseSlice(buf.items));
+
+    // Valid float >1024 bytes without underscores (forces parseFloatFallback direct slice path)
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(alloc, "1.");
+    try buf.appendNTimes(alloc, '5', 25);
+    try buf.appendNTimes(alloc, '0', 1100);
+    const parsed_long = try parseSlice(buf.items);
+    try testing.expectApproxEqRel(@as(f64, 1.5555555555555556), parsed_long.float, 1e-15);
+
+    // Valid float >1024 bytes WITH underscores (forces compacting fallback path)
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(alloc, "1_0.");
+    for (0..1100) |i| {
+        if (i > 0 and i % 4 == 0) try buf.append(alloc, '_');
+        try buf.append(alloc, if (i == 0) '5' else '0');
+    }
+    const parsed_long_us = try parseSlice(buf.items);
+    try testing.expectEqual(ParsedNumber{ .float = 10.5 }, parsed_long_us);
 }

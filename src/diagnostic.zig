@@ -27,7 +27,7 @@ pub const ErrorCode = enum(u32) {
         return @fromBackingInt(@intCast(raw));
     }
 
-    /// Stable `SCREAMING_SNAKE_CASE` error identifier (matches JS `err.code`).
+    /// Stable `SCREAMING_SNAKE_CASE` error identifier.
     pub fn name(self: ErrorCode) [:0]const u8 {
         return switch (self) {
             .ok => "OK",
@@ -77,7 +77,7 @@ pub const Diagnostic = struct {
     offset: usize = 0,
     /// 1-based line number (0 if N/A).
     line: u32 = 0,
-    /// 1-based byte column within `line` (0 if N/A).
+    /// 1-based Unicode codepoint column within `line` (0 if N/A).
     column: u32 = 0,
 
     pub fn fromErrorCode(code: ErrorCode, input: ?[]const u8, raw_offset: usize) Diagnostic {
@@ -127,28 +127,45 @@ pub fn errorNameFromCode(raw_code: u32) [:0]const u8 {
 }
 
 /// Cold-path line/column calculator from a 0-based byte offset.
+/// `column` is counted in Unicode codepoints (ignoring UTF-8 continuation bytes).
 pub fn computeLineCol(input: []const u8, raw_offset: usize) struct { offset: usize, line: u32, column: u32 } {
     const off = @min(raw_offset, input.len);
     var line: u32 = 1;
-    var line_start: usize = 0;
+    var col: u32 = 1;
     var i: usize = 0;
     while (i < off) {
-        if (input[i] == '\r') {
+        const b = input[i];
+        if (b == '\r') {
             if (i + 1 < off and input[i + 1] == '\n') {
                 i += 2;
             } else {
                 i += 1;
             }
             line +|= 1;
-            line_start = i;
-        } else if (input[i] == '\n') {
+            col = 1;
+        } else if (b == '\n') {
             i += 1;
             line +|= 1;
-            line_start = i;
+            col = 1;
         } else {
+            if ((b & 0xC0) != 0x80) {
+                col +|= 1;
+            }
             i += 1;
         }
     }
-    const col: u32 = @intCast(@min((off - line_start) + 1, std.math.maxInt(u32)));
     return .{ .offset = off, .line = line, .column = col };
+}
+
+test "diagnostic: computeLineCol counts columns in Unicode codepoints" {
+    const s = "café = 1\na😀b = 2\n";
+    // "café = 1": 'c'(1) 'a'(2) 'f'(3) 'é'(4, 2 bytes) ' '(5) '='(6)
+    const l1 = computeLineCol(s, 6);
+    try std.testing.expectEqual(@as(u32, 1), l1.line);
+    try std.testing.expectEqual(@as(u32, 6), l1.column);
+
+    // Line 2 starts at byte 10 ("a😀b"): 'a'(1) '😀'(2, 4 bytes) 'b'(3)
+    const l2_b = computeLineCol(s, 15);
+    try std.testing.expectEqual(@as(u32, 2), l2_b.line);
+    try std.testing.expectEqual(@as(u32, 3), l2_b.column);
 }

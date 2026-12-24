@@ -17,7 +17,7 @@ pub const datetime = @import("datetime.zig");
 pub const diagnostic = @import("diagnostic.zig");
 pub const document = @import("document.zig");
 
-pub const version = "1.0.1";
+pub const version = "1.0.2";
 pub const abi_version: u32 = 1;
 
 pub const TomlError = document.TomlError;

@@ -254,3 +254,124 @@ test "structured Diagnostic reports code, line, column, and offset" {
     try testing.expectEqual(ztoml.ErrorCode.ok, d4.code);
     try testing.expectEqual(@as(u32, 0), d4.line);
 }
+
+test "hardening: max_depth = maxInt(u32) does not overflow and dotted inline tables enforce depth" {
+    const alloc = testing.allocator;
+
+    var doc = try ztoml.Document.parseWithOptions(
+        alloc,
+        "[a.b]\nc = { x.y.z = { k = 1 } }\n",
+        .{ .max_depth = std.math.maxInt(u32) },
+    );
+    defer doc.deinit();
+
+    // `a = { x.y.z = { k = 1 } }`:
+    //   outer `{}` = depth 1, `x` = 2, `y` = 3, inner `{ k = 1 }` = 4
+    try testing.expectError(
+        ztoml.TomlError.DepthExceeded,
+        ztoml.Document.parseWithOptions(alloc, "a = { x.y.z = { k = 1 } }\n", .{ .max_depth = 3 }),
+    );
+    var ok_doc = try ztoml.Document.parseWithOptions(
+        alloc,
+        "a = { x.y.z = { k = 1 } }\n",
+        .{ .max_depth = 4 },
+    );
+    defer ok_doc.deinit();
+}
+
+test "hardening: string diagnostics point at offending byte and comments return InvalidUtf8" {
+    const alloc = testing.allocator;
+
+    // Invalid escape inside single-line basic string: s = "abc\q"
+    // '\' is at byte offset 8, line 1, col 9 (NOT opening '"' at offset 4)
+    var d_esc: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidEscape,
+        ztoml.Document.parseWithOptions(alloc, "s = \"abc\\q\"\n", .{ .diagnostic = &d_esc }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.invalid_escape, d_esc.code);
+    try testing.expectEqual(@as(u32, 1), d_esc.line);
+    try testing.expectEqual(@as(u32, 9), d_esc.column);
+    try testing.expectEqual(@as(usize, 8), d_esc.offset);
+
+    // Invalid UTF-8 inside single-line basic string: s = "ab\xFF"
+    var d_utf8: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidUtf8,
+        ztoml.Document.parseWithOptions(alloc, "s = \"ab\xFF\"\n", .{ .diagnostic = &d_utf8 }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.invalid_utf8, d_utf8.code);
+    try testing.expectEqual(@as(u32, 1), d_utf8.line);
+    try testing.expect(d_utf8.offset >= 5);
+
+    // Invalid UTF-8 inside comment returns TomlError.InvalidUtf8
+    var d_cmt: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidUtf8,
+        ztoml.Document.parseWithOptions(alloc, "a = 1 # bad \xFF comment\n", .{ .diagnostic = &d_cmt }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.invalid_utf8, d_cmt.code);
+}
+
+test "hardening: header and scalar diagnostics point accurately, countNodes handles wide trees, and -00:00 round-trips" {
+    const alloc = testing.allocator;
+
+    // 1) Duplicate standard table header points to line 2, col 1 (NOT line 3)
+    var d_hdr: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.DuplicateKey,
+        ztoml.Document.parseWithOptions(alloc, "[a]\n[a]\n", .{ .diagnostic = &d_hdr }),
+    );
+    try testing.expectEqual(@as(u32, 2), d_hdr.line);
+    try testing.expectEqual(@as(u32, 1), d_hdr.column);
+
+    // 2) Duplicate array-of-tables header points to line 2, col 1
+    var d_aot: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.DuplicateKey,
+        ztoml.Document.parseWithOptions(alloc, "[a]\n[[a]]\n", .{ .diagnostic = &d_aot }),
+    );
+    try testing.expectEqual(@as(u32, 2), d_aot.line);
+    try testing.expectEqual(@as(u32, 1), d_aot.column);
+
+    // 3) InvalidNumber points to start of literal (`01` at col 5)
+    var d_num: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidNumber,
+        ztoml.Document.parseWithOptions(alloc, "x = 01\n", .{ .diagnostic = &d_num }),
+    );
+    try testing.expectEqual(@as(u32, 1), d_num.line);
+    try testing.expectEqual(@as(u32, 5), d_num.column);
+
+    // 4) InvalidDateTime points to start of literal (`2024-02-30` at col 5)
+    var d_dt: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.InvalidDateTime,
+        ztoml.Document.parseWithOptions(alloc, "d = 2024-02-30\n", .{ .diagnostic = &d_dt }),
+    );
+    try testing.expectEqual(@as(u32, 1), d_dt.line);
+    try testing.expectEqual(@as(u32, 5), d_dt.column);
+
+    // 5) Value.countNodes() on non-root wide (>300 elements) nested structure
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "top = 1\n[sub]\nwide = [");
+    for (0..320) |i| {
+        if (i > 0) try buf.appendSlice(alloc, ", ");
+        try buf.appendSlice(alloc, "1");
+    }
+    try buf.appendSlice(alloc, "]\ndeep = [[[[42]]]]\n");
+    var wide_doc = try ztoml.Document.parse(alloc, buf.items);
+    defer wide_doc.deinit();
+    // root (1) + top (1) + sub (1 + wide(1+320) + deep(5)) = 329 total; sub = 327
+    try testing.expectEqual(@as(usize, 327), wide_doc.root().get("sub").?.countNodes());
+    try testing.expectEqual(@as(usize, 329), wide_doc.countNodes());
+
+    // 6) RFC 3339 `-00:00` offset round-trips through parse + stringify
+    const dt_src = "ts = 1979-05-27T07:32:00-00:00\n";
+    var dt_doc = try ztoml.Document.parse(alloc, dt_src);
+    defer dt_doc.deinit();
+    const dt_out = try dt_doc.stringify(alloc);
+    defer alloc.free(dt_out);
+    try testing.expectEqualStrings(dt_src, dt_out);
+}

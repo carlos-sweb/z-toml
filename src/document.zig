@@ -279,6 +279,11 @@ pub const Document = struct {
     pub fn parseWithOptions(allocator: Allocator, input: []const u8, options: ParseOptions) TomlError!Document {
         if (options.diagnostic) |d| d.* = .{};
 
+        if (input.len > std.math.maxInt(u32) - simd.PAD_BYTES) {
+            if (options.diagnostic) |d| d.* = Diagnostic.fromErrorCode(.out_of_memory, null, 0);
+            return TomlError.OutOfMemory;
+        }
+
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const aa = arena.allocator();
@@ -566,45 +571,76 @@ pub const Value = struct {
         };
     }
 
-    /// Count all nodes in the subtree rooted at `self` (matches cross-engine benchmark checksum).
+    /// Count all nodes in the subtree rooted at `self` iteratively in O(depth) stack space.
     pub fn countNodes(self: Value) usize {
         // Root counts every node in `self.doc.nodes`!
         if (self.idx == 0) return self.doc.nodes.len;
-        // Subtree iterative count using a small stack if ever called on non-root.
-        var total: usize = 0;
-        var stack_buf: [256]u32 = undefined;
+
+        const Frame = struct {
+            container_id: u32,
+            pos: usize,
+            is_table: bool,
+        };
+
+        var total: usize = 1;
+        const root_node = self.doc.nodes[self.idx];
+        var stack_buf: [512]Frame = undefined;
         var sp: usize = 0;
-        stack_buf[0] = self.idx;
-        sp = 1;
+        switch (root_node.rawTag()) {
+            .array, .array_of_tables => {
+                stack_buf[0] = .{ .container_id = @intCast(root_node.payload.u), .pos = 0, .is_table = false };
+                sp = 1;
+            },
+            .table => {
+                stack_buf[0] = .{ .container_id = @intCast(root_node.payload.u), .pos = 0, .is_table = true };
+                sp = 1;
+            },
+            else => return 1,
+        }
+
         while (sp > 0) {
-            sp -= 1;
-            const id = stack_buf[sp];
-            total += 1;
-            const n = self.doc.nodes[id];
-            switch (n.rawTag()) {
+            const top = &stack_buf[sp - 1];
+            const child_idx: u32 = if (top.is_table) blk: {
+                const entries = self.doc.tables[top.container_id].entries.items;
+                if (top.pos >= entries.len) {
+                    sp -= 1;
+                    continue;
+                }
+                const idx = entries[top.pos].node_idx;
+                top.pos += 1;
+                break :blk idx;
+            } else blk: {
+                const items = self.doc.arrays[top.container_id].items.items;
+                if (top.pos >= items.len) {
+                    sp -= 1;
+                    continue;
+                }
+                const idx = items[top.pos];
+                top.pos += 1;
+                break :blk idx;
+            };
+
+            const child = self.doc.nodes[child_idx];
+            switch (child.rawTag()) {
                 .array, .array_of_tables => {
-                    const items = self.doc.arrays[@intCast(n.payload.u)].items.items;
-                    for (items) |child| {
-                        if (sp < stack_buf.len) {
-                            stack_buf[sp] = child;
-                            sp += 1;
-                        } else {
-                            total += (Value{ .doc = self.doc, .idx = child }).countNodes();
-                        }
+                    total += 1;
+                    if (sp < stack_buf.len) {
+                        stack_buf[sp] = .{ .container_id = @intCast(child.payload.u), .pos = 0, .is_table = false };
+                        sp += 1;
+                    } else {
+                        total += (Value{ .doc = self.doc, .idx = child_idx }).countNodes() - 1;
                     }
                 },
                 .table => {
-                    const entries = self.doc.tables[@intCast(n.payload.u)].entries.items;
-                    for (entries) |e| {
-                        if (sp < stack_buf.len) {
-                            stack_buf[sp] = e.node_idx;
-                            sp += 1;
-                        } else {
-                            total += (Value{ .doc = self.doc, .idx = e.node_idx }).countNodes();
-                        }
+                    total += 1;
+                    if (sp < stack_buf.len) {
+                        stack_buf[sp] = .{ .container_id = @intCast(child.payload.u), .pos = 0, .is_table = true };
+                        sp += 1;
+                    } else {
+                        total += (Value{ .doc = self.doc, .idx = child_idx }).countNodes() - 1;
                     }
                 },
-                else => {},
+                else => total += 1,
             }
         }
         return total;
@@ -639,6 +675,8 @@ const ContainerFrame = struct {
     node_idx: u32,
     /// For `.inline_table`: the resolved target table & key where the pending value will be stored.
     target_table_id: u32 = 0,
+    /// Nesting depth of this container (handles inline tables with dotted keys accurately).
+    depth: u32 = 0,
     pending_key: KeyRef = .{ .offset = 0, .len = 0, .in_str_buf = false, .is_bare = false },
     pending_hash: u32 = 0,
 };
@@ -656,6 +694,11 @@ const Parser = struct {
     arrays: std.ArrayList(ArrayData),
     frames: std.ArrayList(ContainerFrame),
     seg_overflow: std.ArrayList(KeyRef),
+
+    inline fn checkU32(n: usize) TomlError!u32 {
+        if (n > std.math.maxInt(u32)) return TomlError.OutOfMemory;
+        return @intCast(n);
+    }
 
     inline fn resolveKey(self: *const Parser, ref: KeyRef) []const u8 {
         const base = if (ref.in_str_buf) self.str_buf.items else self.backing;
@@ -752,17 +795,21 @@ const Parser = struct {
             const res = simd.findBasicStringSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
             pos = res.pos;
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             const c = p[pos];
             if (c == '"') {
                 const slen = pos - start;
                 if (has_non_ascii and !simd.isValidUtf8(self.backing[start..pos])) {
+                    self.pos = start;
                     return TomlError.InvalidUtf8;
                 }
                 self.pos = pos + 1;
                 return .{
-                    .offset = @intCast(start),
-                    .len = @intCast(slen),
+                    .offset = try checkU32(start),
+                    .len = try checkU32(slen),
                     .in_str_buf = false,
                     .clean = true,
                 };
@@ -771,6 +818,7 @@ const Parser = struct {
                 break; // fall through to slow escape-decoding path
             }
             // Control char (0x00..0x08, 0x0A..0x1F, 0x7F): LF/CR/etc.
+            self.pos = pos;
             if (c == '\n' or c == '\r') return TomlError.UnterminatedString;
             return TomlError.UnexpectedToken;
         }
@@ -779,6 +827,7 @@ const Parser = struct {
         const out_start = self.str_buf.items.len;
         if (pos > start) {
             if (has_non_ascii and !simd.isValidUtf8(self.backing[start..pos])) {
+                self.pos = start;
                 return TomlError.InvalidUtf8;
             }
             try self.str_buf.appendSlice(self.aa, self.backing[start..pos]);
@@ -787,13 +836,14 @@ const Parser = struct {
         while (true) {
             const c = p[pos];
             if (c == '\\') {
+                self.pos = pos;
                 pos = try self.decodeEscape(pos);
             } else if (c == '"') {
                 self.pos = pos + 1;
                 const out_len = self.str_buf.items.len - out_start;
                 return .{
-                    .offset = @intCast(out_start),
-                    .len = @intCast(out_len),
+                    .offset = try checkU32(out_start),
+                    .len = try checkU32(out_len),
                     .in_str_buf = true,
                     .clean = false,
                 };
@@ -801,22 +851,31 @@ const Parser = struct {
                 try self.str_buf.append(self.aa, '\t');
                 pos += 1;
             } else if (c == '\n' or c == '\r') {
+                self.pos = pos;
                 return TomlError.UnterminatedString;
             } else if (simd.is_forbidden_ctrl[c]) {
+                self.pos = pos;
                 return TomlError.UnexpectedToken;
             } else {
                 const seg_start = pos;
                 const res = simd.findBasicStringSpecialPadded(p, pos);
                 pos = res.pos;
-                if (pos >= n) return TomlError.UnterminatedString;
+                if (pos >= n) {
+                    self.pos = pos;
+                    return TomlError.UnterminatedString;
+                }
                 if (pos > seg_start) {
                     if (res.has_non_ascii and !simd.isValidUtf8(self.backing[seg_start..pos])) {
+                        self.pos = seg_start;
                         return TomlError.InvalidUtf8;
                     }
                     try self.str_buf.appendSlice(self.aa, self.backing[seg_start..pos]);
                 }
             }
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
         }
     }
 
@@ -826,7 +885,10 @@ const Parser = struct {
         const p = self.ptr;
         const n = self.len;
         const esc_pos = bs_pos + 1;
-        if (esc_pos >= n) return TomlError.UnterminatedString;
+        if (esc_pos >= n) {
+            self.pos = esc_pos;
+            return TomlError.UnterminatedString;
+        }
         const ec = p[esc_pos];
         const decoded = simd.esc_decode[ec];
         if (decoded != 0xFF) {
@@ -834,23 +896,45 @@ const Parser = struct {
             return esc_pos + 1;
         }
         if (ec == 'u') {
-            if (esc_pos + 5 > n) return TomlError.InvalidEscape;
-            const cp = simd.parseHex4(p[esc_pos + 1 ..][0..4]) orelse return TomlError.InvalidEscape;
+            if (esc_pos + 5 > n) {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            }
+            const cp = simd.parseHex4(p[esc_pos + 1 ..][0..4]) orelse {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            };
             // Reject UTF-16 surrogates (not valid Unicode scalar values).
-            if (cp >= 0xD800 and cp <= 0xDFFF) return TomlError.InvalidEscape;
+            if (cp >= 0xD800 and cp <= 0xDFFF) {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            }
             var enc: [4]u8 = undefined;
-            const elen = std.unicode.utf8Encode(cp, &enc) catch return TomlError.InvalidEscape;
+            const elen = std.unicode.utf8Encode(cp, &enc) catch {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            };
             try self.str_buf.appendSlice(self.aa, enc[0..elen]);
             return esc_pos + 5;
         }
         if (ec == 'U') {
-            if (esc_pos + 9 > n) return TomlError.InvalidEscape;
-            const cp = simd.parseHex8Scalar(p[esc_pos + 1 ..][0..8]) orelse return TomlError.InvalidEscape;
+            if (esc_pos + 9 > n) {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            }
+            const cp = simd.parseHex8Scalar(p[esc_pos + 1 ..][0..8]) orelse {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            };
             var enc: [4]u8 = undefined;
-            const elen = std.unicode.utf8Encode(cp, &enc) catch return TomlError.InvalidEscape;
+            const elen = std.unicode.utf8Encode(cp, &enc) catch {
+                self.pos = bs_pos;
+                return TomlError.InvalidEscape;
+            };
             try self.str_buf.appendSlice(self.aa, enc[0..elen]);
             return esc_pos + 9;
         }
+        self.pos = bs_pos;
         return TomlError.InvalidEscape;
     }
 
@@ -865,20 +949,25 @@ const Parser = struct {
             const res = simd.findLiteralStringSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
             pos = res.pos;
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             const c = p[pos];
             if (c == '\'') {
                 if (has_non_ascii and !simd.isValidUtf8(self.backing[start..pos])) {
+                    self.pos = start;
                     return TomlError.InvalidUtf8;
                 }
                 self.pos = pos + 1;
                 return .{
-                    .offset = @intCast(start),
-                    .len = @intCast(pos - start),
+                    .offset = try checkU32(start),
+                    .len = try checkU32(pos - start),
                     .in_str_buf = false,
                     .clean = false, // may contain `"` or `\` or `\t`
                 };
             }
+            self.pos = pos;
             if (c == '\n' or c == '\r') return TomlError.UnterminatedString;
             return TomlError.UnexpectedToken;
         }
@@ -907,7 +996,10 @@ const Parser = struct {
             const res = simd.findMlBasicSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
             pos = res.pos;
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             const c = p[pos];
             if (c == '"') {
                 var q: usize = 1;
@@ -916,16 +1008,20 @@ const Parser = struct {
                     pos += q;
                     continue;
                 }
-                if (q > 5) return TomlError.UnexpectedToken;
+                if (q > 5) {
+                    self.pos = pos;
+                    return TomlError.UnexpectedToken;
+                }
                 const extra = q - 3; // 0, 1, or 2 trailing quotes belong to content
                 const end = pos + extra;
                 if (has_non_ascii and !simd.isValidUtf8(self.backing[start..end])) {
+                    self.pos = start;
                     return TomlError.InvalidUtf8;
                 }
                 self.pos = pos + q;
                 return .{
-                    .offset = @intCast(start),
-                    .len = @intCast(end - start),
+                    .offset = try checkU32(start),
+                    .len = try checkU32(end - start),
                     .in_str_buf = false,
                     .clean = false,
                 };
@@ -935,12 +1031,14 @@ const Parser = struct {
                     pos += 2;
                     continue;
                 }
+                self.pos = pos;
                 return TomlError.UnexpectedToken;
             }
             if (c == '\\') {
                 break; // fall through to slow path for escape / line-ending trim
             }
             // Forbidden control char.
+            self.pos = pos;
             return TomlError.UnexpectedToken;
         }
 
@@ -948,13 +1046,17 @@ const Parser = struct {
         const out_start = self.str_buf.items.len;
         if (pos > start) {
             if (has_non_ascii and !simd.isValidUtf8(self.backing[start..pos])) {
+                self.pos = start;
                 return TomlError.InvalidUtf8;
             }
             try self.str_buf.appendSlice(self.aa, self.backing[start..pos]);
         }
 
         while (true) {
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             const c = p[pos];
             if (c == '"') {
                 var q: usize = 1;
@@ -964,13 +1066,16 @@ const Parser = struct {
                     pos += q;
                     continue;
                 }
-                if (q > 5) return TomlError.UnexpectedToken;
+                if (q > 5) {
+                    self.pos = pos;
+                    return TomlError.UnexpectedToken;
+                }
                 const extra = q - 3;
                 if (extra > 0) try self.str_buf.appendNTimes(self.aa, '"', extra);
                 self.pos = pos + q;
                 return .{
-                    .offset = @intCast(out_start),
-                    .len = @intCast(self.str_buf.items.len - out_start),
+                    .offset = try checkU32(out_start),
+                    .len = try checkU32(self.str_buf.items.len - out_start),
                     .in_str_buf = true,
                     .clean = false,
                 };
@@ -981,6 +1086,7 @@ const Parser = struct {
                     pos += 2;
                     continue;
                 }
+                self.pos = pos;
                 return TomlError.UnexpectedToken;
             }
             if (c == '\\') {
@@ -998,6 +1104,7 @@ const Parser = struct {
                             if (pos + 1 < n and p[pos + 1] == '\n') {
                                 pos += 2;
                             } else {
+                                self.pos = pos;
                                 return TomlError.UnexpectedToken;
                             }
                         } else {
@@ -1007,18 +1114,29 @@ const Parser = struct {
                     continue;
                 }
                 // Otherwise, if there were spaces after `\` without a newline, it's invalid!
-                if (ws > pos + 1) return TomlError.InvalidEscape;
+                if (ws > pos + 1) {
+                    self.pos = pos;
+                    return TomlError.InvalidEscape;
+                }
+                self.pos = pos;
                 pos = try self.decodeEscape(pos);
                 continue;
             }
-            if (simd.is_forbidden_ml_ctrl[c]) return TomlError.UnexpectedToken;
+            if (simd.is_forbidden_ml_ctrl[c]) {
+                self.pos = pos;
+                return TomlError.UnexpectedToken;
+            }
 
             const seg_start = pos;
             const res = simd.findMlBasicSpecialPadded(p, pos);
             pos = res.pos;
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             if (pos > seg_start) {
                 if (res.has_non_ascii and !simd.isValidUtf8(self.backing[seg_start..pos])) {
+                    self.pos = seg_start;
                     return TomlError.InvalidUtf8;
                 }
                 try self.str_buf.appendSlice(self.aa, self.backing[seg_start..pos]);
@@ -1047,7 +1165,10 @@ const Parser = struct {
             const res = simd.findMlLiteralSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
             pos = res.pos;
-            if (pos >= n) return TomlError.UnterminatedString;
+            if (pos >= n) {
+                self.pos = pos;
+                return TomlError.UnterminatedString;
+            }
             const c = p[pos];
             if (c == '\'') {
                 var q: usize = 1;
@@ -1056,16 +1177,20 @@ const Parser = struct {
                     pos += q;
                     continue;
                 }
-                if (q > 5) return TomlError.UnexpectedToken;
+                if (q > 5) {
+                    self.pos = pos;
+                    return TomlError.UnexpectedToken;
+                }
                 const extra = q - 3;
                 const end = pos + extra;
                 if (has_non_ascii and !simd.isValidUtf8(self.backing[start..end])) {
+                    self.pos = start;
                     return TomlError.InvalidUtf8;
                 }
                 self.pos = pos + q;
                 return .{
-                    .offset = @intCast(start),
-                    .len = @intCast(end - start),
+                    .offset = try checkU32(start),
+                    .len = try checkU32(end - start),
                     .in_str_buf = false,
                     .clean = false,
                 };
@@ -1075,8 +1200,10 @@ const Parser = struct {
                     pos += 2;
                     continue;
                 }
+                self.pos = pos;
                 return TomlError.UnexpectedToken;
             }
+            self.pos = pos;
             return TomlError.UnexpectedToken;
         }
     }
@@ -1211,7 +1338,7 @@ const Parser = struct {
         if (tag == .table or tag == .array_of_tables or tag == .array) {
             tbl.has_nested = true;
         }
-        const new_idx: u32 = @intCast(tbl.entries.items.len);
+        const new_idx: u32 = try checkU32(tbl.entries.items.len);
         try tbl.entries.append(self.aa, .{
             .key = key_ref,
             .hash = h,
@@ -1239,14 +1366,14 @@ const Parser = struct {
 
     fn createChildTable(self: *Parser, parent_id: u32, state: TableState, owner_scope: u32) TomlError!struct { table_id: u32, node_idx: u32 } {
         const parent_depth = self.tables.items[parent_id].depth;
-        if (parent_depth + 1 > self.max_depth) return TomlError.DepthExceeded;
-        const tid: u32 = @intCast(self.tables.items.len);
+        if (parent_depth >= self.max_depth) return TomlError.DepthExceeded;
+        const tid: u32 = try checkU32(self.tables.items.len);
         try self.tables.append(self.aa, .{
             .state = state,
             .owner_scope = owner_scope,
             .depth = parent_depth + 1,
         });
-        const nid: u32 = @intCast(self.nodes.items.len);
+        const nid: u32 = try checkU32(self.nodes.items.len);
         try self.nodes.append(self.aa, Node.makeTable(tid));
         return .{ .table_id = tid, .node_idx = nid };
     }
@@ -1319,9 +1446,9 @@ const Parser = struct {
             if (n.rawTag() != .array_of_tables) return TomlError.DuplicateKey;
             aid = @intCast(n.payload.u);
         } else {
-            aid = @intCast(self.arrays.items.len);
+            aid = try checkU32(self.arrays.items.len);
             try self.arrays.append(self.aa, .{});
-            const arr_nid: u32 = @intCast(self.nodes.items.len);
+            const arr_nid: u32 = try checkU32(self.nodes.items.len);
             try self.nodes.append(self.aa, Node.makeArray(aid, true));
             try self.insertIntoTable(parent_id, last, h, arr_nid);
         }
@@ -1388,7 +1515,7 @@ const Parser = struct {
                 try self.parseMultilineBasicString()
             else
                 try self.parseSingleBasicString();
-            const nid: u32 = @intCast(self.nodes.items.len);
+            const nid: u32 = try checkU32(self.nodes.items.len);
             try self.nodes.append(self.aa, Node.makeString(ps.offset, ps.len, ps.in_str_buf, ps.clean));
             return nid;
         }
@@ -1398,7 +1525,7 @@ const Parser = struct {
                 try self.parseMultilineLiteralString()
             else
                 try self.parseSingleLiteralString();
-            const nid: u32 = @intCast(self.nodes.items.len);
+            const nid: u32 = try checkU32(self.nodes.items.len);
             try self.nodes.append(self.aa, Node.makeString(ps.offset, ps.len, ps.in_str_buf, ps.clean));
             return nid;
         }
@@ -1422,7 +1549,7 @@ const Parser = struct {
 
         self.pos = end;
         const raw = self.backing[start..end];
-        const nid: u32 = @intCast(self.nodes.items.len);
+        const nid: u32 = try checkU32(self.nodes.items.len);
 
         // Booleans.
         if (raw.len == 4 and std.mem.eql(u8, raw, "true")) {
@@ -1447,13 +1574,19 @@ const Parser = struct {
             (raw[0] >= '0' and raw[0] <= '9') and
             (raw[1] >= '0' and raw[1] <= '9');
         if (is_date_shape or is_time_shape) {
-            const dt = datetime.parseSlice(raw) catch return TomlError.InvalidDateTime;
+            const dt = datetime.parseSlice(raw) catch {
+                self.pos = start;
+                return TomlError.InvalidDateTime;
+            };
             try self.nodes.append(self.aa, Node.makeDateTime(dt));
             return nid;
         }
 
         // Numbers (decimal int, hex/oct/bin int, float, inf/nan).
-        const parsed = number_parse.parseSlice(raw) catch return TomlError.InvalidNumber;
+        const parsed = number_parse.parseSlice(raw) catch {
+            self.pos = start;
+            return TomlError.InvalidNumber;
+        };
         switch (parsed) {
             .int => |iv| try self.nodes.append(self.aa, Node.makeInt(iv)),
             .float => |fv| try self.nodes.append(self.aa, Node.makeFloat(fv)),
@@ -1482,13 +1615,21 @@ const Parser = struct {
                 if (self.pos >= self.len) return TomlError.UnexpectedEnd;
                 const c = self.ptr[self.pos];
                 if (c == '[') {
-                    if (base_depth + self.frames.items.len + 1 > self.max_depth) {
+                    const cur_depth: u32 = if (self.frames.items.len > 0) blk: {
+                        const top = self.frames.items[self.frames.items.len - 1];
+                        break :blk if (top.kind == .inline_table)
+                            self.tables.items[top.target_table_id].depth
+                        else
+                            top.depth;
+                    } else base_depth;
+                    if (cur_depth >= self.max_depth) {
                         return TomlError.DepthExceeded;
                     }
+                    const next_depth = cur_depth + 1;
                     self.pos += 1;
-                    const aid: u32 = @intCast(self.arrays.items.len);
+                    const aid: u32 = try checkU32(self.arrays.items.len);
                     try self.arrays.append(self.aa, .{});
-                    const nid: u32 = @intCast(self.nodes.items.len);
+                    const nid: u32 = try checkU32(self.nodes.items.len);
                     try self.nodes.append(self.aa, Node.makeArray(aid, false));
 
                     try self.skipWsAndComments();
@@ -1503,22 +1644,31 @@ const Parser = struct {
                         .kind = .array,
                         .container_id = aid,
                         .node_idx = nid,
+                        .depth = next_depth,
                     });
                     continue :state_loop .parse_val;
                 }
 
                 if (c == '{') {
-                    if (base_depth + self.frames.items.len + 1 > self.max_depth) {
+                    const cur_depth: u32 = if (self.frames.items.len > 0) blk: {
+                        const top = self.frames.items[self.frames.items.len - 1];
+                        break :blk if (top.kind == .inline_table)
+                            self.tables.items[top.target_table_id].depth
+                        else
+                            top.depth;
+                    } else base_depth;
+                    if (cur_depth >= self.max_depth) {
                         return TomlError.DepthExceeded;
                     }
+                    const next_depth = cur_depth + 1;
                     self.pos += 1;
-                    const tid: u32 = @intCast(self.tables.items.len);
+                    const tid: u32 = try checkU32(self.tables.items.len);
                     try self.tables.append(self.aa, .{
                         .state = .explicit_header, // active while open; sealed on `}`
                         .owner_scope = tid,
-                        .depth = @intCast(base_depth + self.frames.items.len + 1),
+                        .depth = next_depth,
                     });
-                    const nid: u32 = @intCast(self.nodes.items.len);
+                    const nid: u32 = try checkU32(self.nodes.items.len);
                     try self.nodes.append(self.aa, Node.makeTable(tid));
 
                     self.skipInlineWs();
@@ -1546,6 +1696,7 @@ const Parser = struct {
                         .container_id = tid,
                         .node_idx = nid,
                         .target_table_id = target.table_id,
+                        .depth = next_depth,
                         .pending_key = target.leaf,
                         .pending_hash = target.hash,
                     });
@@ -1659,6 +1810,7 @@ const Parser = struct {
             if (self.pos >= self.len) break;
 
             if (self.ptr[self.pos] == '[') {
+                const header_pos = self.pos;
                 if (self.pos + 1 < self.len and self.ptr[self.pos + 1] == '[') {
                     // Array of tables: `[[a.b.c]]`
                     self.pos += 2;
@@ -1669,7 +1821,10 @@ const Parser = struct {
                     }
                     self.pos += 2;
                     try self.skipToLineEnd();
-                    current_table_id = try self.openArrayOfTables(segs);
+                    current_table_id = self.openArrayOfTables(segs) catch |err| {
+                        self.pos = header_pos;
+                        return err;
+                    };
                 } else {
                     // Standard table: `[a.b.c]`
                     self.pos += 1;
@@ -1680,7 +1835,10 @@ const Parser = struct {
                     }
                     self.pos += 1;
                     try self.skipToLineEnd();
-                    current_table_id = try self.openStandardTable(segs);
+                    current_table_id = self.openStandardTable(segs) catch |err| {
+                        self.pos = header_pos;
+                        return err;
+                    };
                 }
                 continue;
             }

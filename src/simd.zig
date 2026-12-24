@@ -142,7 +142,7 @@ pub inline fn skipInlineWsPadded(ptr: [*]const u8, pos: usize) usize {
 /// Skip `# ...` comment starting right after `#`, validating TOML 1.0.0 comment
 /// rules (no control chars `0x00..0x08`, `0x0B..0x1F`, `0x7F`, no bare `\r`,
 /// and valid UTF-8). Stops at `\n`, `\r\n`, or `input_len`.
-pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error{UnexpectedToken}!usize {
+pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error{ UnexpectedToken, InvalidUtf8 }!usize {
     var p = start;
     const v_ctrl_i8: Vec32i8 = @splat(0x20);
     const v_del: Vec32 = @splat(0x7F);
@@ -159,17 +159,17 @@ pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error
         }
         p += @ctz(mask);
         if (p >= input_len) {
-            if (has_non_ascii and !isValidUtf8(ptr[start..input_len])) return error.UnexpectedToken;
+            if (has_non_ascii and !isValidUtf8(ptr[start..input_len])) return error.InvalidUtf8;
             return input_len;
         }
         const c = ptr[p];
         if (c == '\n') {
-            if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.UnexpectedToken;
+            if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
             return p;
         }
         if (c == '\r') {
             if (p + 1 < input_len and ptr[p + 1] == '\n') {
-                if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.UnexpectedToken;
+                if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
                 return p;
             }
             return error.UnexpectedToken; // bare CR is invalid in TOML 1.0.0
@@ -181,7 +181,38 @@ pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error
         if (c >= 0x80) {
             has_non_ascii = true;
             p += 1;
-            continue;
+            const v_ctrl_u8: Vec32 = @splat(0x20);
+            while (true) {
+                const v2: Vec32 = ptr[p..][0..32].*;
+                const sp2 = (v2 < v_ctrl_u8) | (v2 == v_del);
+                const m2: u32 = @bitCast(sp2);
+                if (m2 == 0) {
+                    p += 32;
+                    continue;
+                }
+                p += @ctz(m2);
+                if (p >= input_len) {
+                    if (!isValidUtf8(ptr[start..input_len])) return error.InvalidUtf8;
+                    return input_len;
+                }
+                const c2 = ptr[p];
+                if (c2 == '\n') {
+                    if (!isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
+                    return p;
+                }
+                if (c2 == '\r') {
+                    if (p + 1 < input_len and ptr[p + 1] == '\n') {
+                        if (!isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
+                        return p;
+                    }
+                    return error.UnexpectedToken;
+                }
+                if (c2 == '\t') {
+                    p += 1;
+                    continue;
+                }
+                return error.UnexpectedToken;
+            }
         }
         // Forbidden control byte (0x00..0x08, 0x0B..0x1F, 0x7F)
         return error.UnexpectedToken;
@@ -547,6 +578,17 @@ test "simd: bare keys, comments, and control char rejection" {
     // Control byte 0x07 inside comment is forbidden in TOML 1.0.0.
     buf[20] = 0x07;
     try testing.expectError(error.UnexpectedToken, skipCommentPadded(&buf, 16, s.len));
+
+    // Long valid UTF-8 comment advances through unsigned SIMD path.
+    var ubuf: [256]u8 = @splat(0);
+    const valid_utf8 = "# café 🌍 áéíóú áéíóú áéíóú áéíóú áéíóú áéíóú áéíóú áéíóú áéíóú áéíóú \n";
+    @memcpy(ubuf[0..valid_utf8.len], valid_utf8);
+    const u_end = try skipCommentPadded(&ubuf, 1, valid_utf8.len);
+    try testing.expectEqual(@as(usize, valid_utf8.len - 1), u_end);
+
+    // Invalid UTF-8 inside comment returns error.InvalidUtf8.
+    ubuf[10] = 0xFF;
+    try testing.expectError(error.InvalidUtf8, skipCommentPadded(&ubuf, 1, valid_utf8.len));
 }
 
 test "simd: writeQuotedStringRaw escapes DEL and controls" {

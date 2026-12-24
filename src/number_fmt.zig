@@ -4,8 +4,6 @@
 //! - `writeTomlFloat`: exact shortest round-trip Schubfach formatter emitting
 //!   TOML 1.0.0 float literals (`inf`, `-inf`, `nan`, `-0.0`, and `.0` suffix on
 //!   integral floats so TOML preserves float typing on round-trip).
-//! - `writeJsNumber`: JS/ECMA-style numeric formatting for `JSValue` bridge
-//!   (`8080` instead of `8080.0`, while keeping `inf`/`-inf`/`nan` valid TOML).
 
 const std = @import("std");
 const tables = @import("pow10_tables.zig");
@@ -116,16 +114,10 @@ pub inline fn writeI64(dst_in: [*]u8, value: i64) [*]u8 {
 /// `.0` when fixed-point output is integral, preserves `-0.0`, emits
 /// `inf`/`-inf`/`nan`).
 pub inline fn writeTomlFloat(dst_in: [*]u8, val: f64) [*]u8 {
-    return writeFloatImpl(dst_in, val, true);
+    return writeFloatImpl(dst_in, val);
 }
 
-/// Write a JSValue number in TOML syntax (`8080` for integers, `3.14` for
-/// fractions, `inf`/`-inf`/`nan` for special floats).
-pub inline fn writeJsNumber(dst_in: [*]u8, val: f64) [*]u8 {
-    return writeFloatImpl(dst_in, val, false);
-}
-
-inline fn writeFloatImpl(dst_in: [*]u8, val: f64, comptime force_decimal: bool) [*]u8 {
+inline fn writeFloatImpl(dst_in: [*]u8, val: f64) [*]u8 {
     const raw: u64 = @bitCast(val);
     const exp_bits: u32 = @intCast((raw >> 52) & 0x7FF);
     const man_bits: u64 = raw & ((@as(u64, 1) << 52) - 1);
@@ -143,16 +135,12 @@ inline fn writeFloatImpl(dst_in: [*]u8, val: f64, comptime force_decimal: bool) 
     }
     const abs_bits = raw & 0x7FFF_FFFF_FFFF_FFFF;
     if (abs_bits == 0) {
-        if (force_decimal) {
-            if ((raw >> 63) != 0) {
-                dst_in[0..4].* = "-0.0".*;
-                return dst_in + 4;
-            }
-            dst_in[0..3].* = "0.0".*;
-            return dst_in + 3;
+        if ((raw >> 63) != 0) {
+            dst_in[0..4].* = "-0.0".*;
+            return dst_in + 4;
         }
-        dst_in[0] = '0';
-        return dst_in + 1;
+        dst_in[0..3].* = "0.0".*;
+        return dst_in + 3;
     }
 
     if (exp_bits >= 1023 and exp_bits <= 1075) {
@@ -166,16 +154,14 @@ inline fn writeFloatImpl(dst_in: [*]u8, val: f64, comptime force_decimal: bool) 
             }
             const mag: u64 = ((@as(u64, 1) << 52) | man_bits) >> frac_bits;
             dst = writeU64(dst, mag);
-            if (force_decimal) {
-                dst[0] = '.';
-                dst[1] = '0';
-                dst += 2;
-            }
+            dst[0] = '.';
+            dst[1] = '0';
+            dst += 2;
             return dst;
         }
     }
 
-    return writeF64Slow(dst_in, raw, exp_bits, force_decimal);
+    return writeF64Slow(dst_in, raw, exp_bits);
 }
 
 const Decimal = struct {
@@ -254,7 +240,7 @@ inline fn schubfachDecimal(exp_bits: u32, man_bits: u64) Decimal {
     return .{ .digits = if (cmp < 0 or (cmp == 0 and (u & 1) == 0)) u else w, .exp10 = k };
 }
 
-noinline fn writeF64Slow(dst_in: [*]u8, raw: u64, exp_bits: u32, comptime force_decimal: bool) [*]u8 {
+noinline fn writeF64Slow(dst_in: [*]u8, raw: u64, exp_bits: u32) [*]u8 {
     var dst = dst_in;
     if ((raw >> 63) != 0) {
         dst[0] = '-';
@@ -262,7 +248,7 @@ noinline fn writeF64Slow(dst_in: [*]u8, raw: u64, exp_bits: u32, comptime force_
     }
     const dec = schubfachDecimal(exp_bits, raw & ((@as(u64, 1) << 52) - 1));
 
-    var d_buf: [32]u8 = undefined;
+    var d_buf: [32]u8 = @splat(0);
     const d_end = writeU64(&d_buf, dec.digits);
     const orig_n: usize = @intFromPtr(d_end) - @intFromPtr(&d_buf);
     const dec_exp: i32 = dec.exp10 + @as(i32, @intCast(orig_n));
@@ -281,11 +267,9 @@ noinline fn writeF64Slow(dst_in: [*]u8, raw: u64, exp_bits: u32, comptime force_
                 @memset(dst[0..zeros], '0');
                 dst += zeros;
             }
-            if (force_decimal) {
-                dst[0] = '.';
-                dst[1] = '0';
-                dst += 2;
-            }
+            dst[0] = '.';
+            dst[1] = '0';
+            dst += 2;
             return dst;
         }
         dst[0..16].* = d_buf[0..16].*;
