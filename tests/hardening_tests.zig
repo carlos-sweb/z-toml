@@ -375,3 +375,39 @@ test "hardening: header and scalar diagnostics point accurately, countNodes hand
     defer alloc.free(dt_out);
     try testing.expectEqualStrings(dt_src, dt_out);
 }
+
+test "hardening: missing '=' checked before duplicate key, dotted DuplicateKey diag, and literal TAB escaping" {
+    const alloc = testing.allocator;
+
+    // 1) Truncated duplicate quoted key without '=' returns UnexpectedEnd, not DuplicateKey
+    try testing.expectError(
+        ztoml.TomlError.UnexpectedEnd,
+        ztoml.Document.parse(alloc, "a = 1\n\"a\""),
+    );
+    // 2) Missing '=' with trailing token returns UnexpectedToken, not DuplicateKey
+    try testing.expectError(
+        ztoml.TomlError.UnexpectedToken,
+        ztoml.Document.parse(alloc, "a = 1\n\"a\" 2"),
+    );
+
+    // 3) Dotted duplicate key diagnostic points to line 2, col 1
+    var d_dup: ztoml.Diagnostic = .{};
+    try testing.expectError(
+        ztoml.TomlError.DuplicateKey,
+        ztoml.Document.parseWithOptions(alloc, "a.b = 1\na.b = 2\n", .{ .diagnostic = &d_dup }),
+    );
+    try testing.expectEqual(ztoml.ErrorCode.duplicate_key, d_dup.code);
+    try testing.expectEqual(@as(u32, 2), d_dup.line);
+    try testing.expectEqual(@as(u32, 1), d_dup.column);
+
+    // 4) Basic string containing literal TAB escapes as \t on stringify and round-trips
+    var tab_doc = try ztoml.Document.parse(alloc, "k = \"a\tb\"\n");
+    defer tab_doc.deinit();
+    try testing.expectEqualStrings("a\tb", tab_doc.root().get("k").?.asString().?);
+    const tab_out = try tab_doc.stringify(alloc);
+    defer alloc.free(tab_out);
+    try testing.expectEqualStrings("k = \"a\\tb\"\n", tab_out);
+    var tab_rt = try ztoml.Document.parse(alloc, tab_out);
+    defer tab_rt.deinit();
+    try testing.expectEqualStrings("a\tb", tab_rt.root().get("k").?.asString().?);
+}

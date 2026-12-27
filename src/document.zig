@@ -791,9 +791,11 @@ const Parser = struct {
 
         // Fast zero-copy scan (SIMD scanner skips allowed `\t` internally).
         var has_non_ascii = false;
+        var has_tab = false;
         while (true) {
             const res = simd.findBasicStringSpecialPadded(p, pos);
             has_non_ascii = has_non_ascii or res.has_non_ascii;
+            has_tab = has_tab or res.has_tab;
             pos = res.pos;
             if (pos >= n) {
                 self.pos = pos;
@@ -811,7 +813,7 @@ const Parser = struct {
                     .offset = try checkU32(start),
                     .len = try checkU32(slen),
                     .in_str_buf = false,
-                    .clean = true,
+                    .clean = !has_tab,
                 };
             }
             if (c == '\\') {
@@ -1681,14 +1683,17 @@ const Parser = struct {
                     }
 
                     // Parse first `key = val` inside inline table.
+                    const key_pos = self.pos;
                     var seg_buf: [16]KeyRef = undefined;
                     const segs = try self.parseDottedKeyPath(&seg_buf);
-                    const target = try self.resolveDottedTarget(tid, segs);
                     self.skipInlineWs();
-                    if (self.pos >= self.len or self.ptr[self.pos] != '=') {
-                        return TomlError.UnexpectedToken;
-                    }
+                    if (self.pos >= self.len) return TomlError.UnexpectedEnd;
+                    if (self.ptr[self.pos] != '=') return TomlError.UnexpectedToken;
                     self.pos += 1;
+                    const target = self.resolveDottedTarget(tid, segs) catch |err| {
+                        self.pos = key_pos;
+                        return err;
+                    };
                     self.skipInlineWs();
 
                     try self.frames.append(self.aa, .{
@@ -1769,14 +1774,17 @@ const Parser = struct {
                     if (self.ptr[self.pos] == '}') return TomlError.UnexpectedToken;
 
                     const top = &self.frames.items[self.frames.items.len - 1];
+                    const key_pos = self.pos;
                     var seg_buf: [16]KeyRef = undefined;
                     const segs = try self.parseDottedKeyPath(&seg_buf);
-                    const target = try self.resolveDottedTarget(top.container_id, segs);
                     self.skipInlineWs();
-                    if (self.pos >= self.len or self.ptr[self.pos] != '=') {
-                        return TomlError.UnexpectedToken;
-                    }
+                    if (self.pos >= self.len) return TomlError.UnexpectedEnd;
+                    if (self.ptr[self.pos] != '=') return TomlError.UnexpectedToken;
                     self.pos += 1;
+                    const target = self.resolveDottedTarget(top.container_id, segs) catch |err| {
+                        self.pos = key_pos;
+                        return err;
+                    };
                     self.skipInlineWs();
 
                     top.target_table_id = target.table_id;
@@ -1875,13 +1883,16 @@ const Parser = struct {
             }
 
             // General key-value pair: quoted or dotted `k1.k2 = value`
+            const key_pos = self.pos;
             const segs = try self.parseDottedKeyPath(&seg_buf);
-            const target = try self.resolveDottedTarget(current_table_id, segs);
             self.skipInlineWs();
-            if (self.pos >= self.len or self.ptr[self.pos] != '=') {
-                return TomlError.UnexpectedToken;
-            }
+            if (self.pos >= self.len) return TomlError.UnexpectedEnd;
+            if (self.ptr[self.pos] != '=') return TomlError.UnexpectedToken;
             self.pos += 1;
+            const target = self.resolveDottedTarget(current_table_id, segs) catch |err| {
+                self.pos = key_pos;
+                return err;
+            };
             self.skipInlineWs();
             if (self.pos >= self.len) return TomlError.UnexpectedEnd;
             const vc = self.ptr[self.pos];

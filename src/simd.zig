@@ -146,7 +146,6 @@ pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error
     var p = start;
     const v_ctrl_i8: Vec32i8 = @splat(0x20);
     const v_del: Vec32 = @splat(0x7F);
-    var has_non_ascii = false;
 
     while (true) {
         const v: Vec32 = ptr[p..][0..32].*;
@@ -158,20 +157,11 @@ pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error
             continue;
         }
         p += @ctz(mask);
-        if (p >= input_len) {
-            if (has_non_ascii and !isValidUtf8(ptr[start..input_len])) return error.InvalidUtf8;
-            return input_len;
-        }
+        if (p >= input_len) return input_len;
         const c = ptr[p];
-        if (c == '\n') {
-            if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
-            return p;
-        }
+        if (c == '\n') return p;
         if (c == '\r') {
-            if (p + 1 < input_len and ptr[p + 1] == '\n') {
-                if (has_non_ascii and !isValidUtf8(ptr[start..p])) return error.InvalidUtf8;
-                return p;
-            }
+            if (p + 1 < input_len and ptr[p + 1] == '\n') return p;
             return error.UnexpectedToken; // bare CR is invalid in TOML 1.0.0
         }
         if (c == '\t') {
@@ -179,7 +169,6 @@ pub fn skipCommentPadded(ptr: [*]const u8, start: usize, input_len: usize) error
             continue;
         }
         if (c >= 0x80) {
-            has_non_ascii = true;
             p += 1;
             const v_ctrl_u8: Vec32 = @splat(0x20);
             while (true) {
@@ -229,6 +218,7 @@ pub inline fn scanBareKeyPadded(ptr: [*]const u8, pos: usize) usize {
 pub const StringScanResult = struct {
     pos: usize,
     has_non_ascii: bool,
+    has_tab: bool = false,
 };
 
 /// Scan forward inside a single-line basic string (`"..."`) until `"`, `\`,
@@ -240,6 +230,7 @@ pub inline fn findBasicStringSpecialPadded(ptr: [*]const u8, pos: usize) StringS
     const v_ctrl_i8: Vec32i8 = @splat(0x20);
     const v_del: Vec32 = @splat(0x7F);
     var non_ascii = false;
+    var has_tab = false;
 
     while (true) {
         const v: Vec32 = ptr[p..][0..32].*;
@@ -253,6 +244,7 @@ pub inline fn findBasicStringSpecialPadded(ptr: [*]const u8, pos: usize) StringS
         const hit = p + @ctz(mask);
         const ch = ptr[hit];
         if (ch == '\t') {
+            has_tab = true;
             p = hit + 1;
             continue;
         }
@@ -271,13 +263,14 @@ pub inline fn findBasicStringSpecialPadded(ptr: [*]const u8, pos: usize) StringS
                 }
                 const hit2 = p + @ctz(m2);
                 if (ptr[hit2] == '\t') {
+                    has_tab = true;
                     p = hit2 + 1;
                     continue;
                 }
-                return .{ .pos = hit2, .has_non_ascii = true };
+                return .{ .pos = hit2, .has_non_ascii = true, .has_tab = has_tab };
             }
         }
-        return .{ .pos = hit, .has_non_ascii = non_ascii };
+        return .{ .pos = hit, .has_non_ascii = non_ascii, .has_tab = has_tab };
     }
 }
 
